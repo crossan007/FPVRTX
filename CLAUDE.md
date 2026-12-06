@@ -5,13 +5,13 @@ HackRF One analog-FPV receiver: 5.8 GHz FM, NTSC. The receiver is `fpvrx.c`; `di
 ## Build and test
 
 - `make` builds. It uses `-march=native`; the dev machine is a Xeon E5-2650 v2 (x86-64-v2, **no AVX2**).
-- **Run `make test` after any change to fpvrx.c.** It's offline, deterministic and takes ~10 s once the synthetic signals are cached. All checks must pass.
+- **Run `make test` after any change to fpvrx.c.** It's offline, deterministic and takes ~25 s once the synthetic signals are cached. All checks must pass.
 - **Reference pictures:** a `WARN picture changed` means the decoded picture differs from `tests/ref/` (synthetic, in git) or `tests/data/ref/` (real captures, git-ignored).
   - If the change was intended, run `make test-ref` and say so.
   - If not, it's a regression.
 - `make test K=<group>` runs a subset. `FPVRX_BIN=<path> python3 -I tests/run.py` tests another build, useful to prove a check catches a regression.
 - **Test inputs:**
-  - Real captures in `tests/data/` are git-ignored: `drone-good.iq` (strong), `drone-fading.iq` (fading). Raw dumps from `dumps/` can stand in.
+  - Real captures in `tests/data/` are git-ignored: `drone-good.iq` (strong), `drone-fading.iq` (fading), and two cuts from live `--capture`s with sync lost and regained, `fade-return.iq` (`dumps/fade.iq` 11.0-20.5 s) and `fade-dropout.iq` (`dumps/fade3.iq` 0-16.5 s), for relock time, free-run and the channel filter in fades (`check_fade`; the signal's return times come from folding the demodulated signal at the line period). A cut must start on a strong signal: a fresh decoder sets its channel filter only at 18 dB+, and one started in a fade runs unfiltered. Raw dumps from `dumps/` can stand in.
   - Synthetic signals come from `gen_test.py` and `gen_latency.py` (seeded) and are cached in `tests/data/gen/`.
 - The remaining compiler warning (`-Wformat-truncation` in `ui_row`) is known and harmless; the Makefile silences it.
 
