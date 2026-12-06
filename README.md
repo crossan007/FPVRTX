@@ -212,7 +212,7 @@ What was chosen, why, and what was measured or went wrong to settle it. The figu
 
 ### Picture
 
-- **The channel filter's width follows the transmitter.** A narrow filter before the FM detector cuts noise on weak signals: 10–32% fewer sparkles on the weak recordings. But a fixed ±5.5 MHz wiped the colour off a transmitter with wider deviation, so the cutoff tracks the measured deviation. A filter that follows the carrier's frequency was tried and did no better.
+- **The channel filter's width follows the transmitter.** A narrow filter before the FM detector cuts noise on weak signals: 10–32% fewer sparkles on the weak recordings. But a fixed ±5.5 MHz wiped the colour off a transmitter with wider deviation, so the cutoff tracks the measured deviation. It's measured only on a strong signal (18 dB and up): in fades noise reads as extra deviation, and the filter opened to ±8 MHz just as the signal came back. A filter that follows the carrier's frequency was tried and did no better.
 - **FM click suppression was tried and dropped.** It made no visible difference on weak recordings: the sparkles there are ordinary FM noise below threshold, not isolated clicks. Temporal sparkle repair, which replaces a dot from earlier fields where the picture is still, does help.
 - **Noise thresholds come from the rows just above, in the same field.** Taking them from the previous field lagged behind fades: 13% more grain and 49% more sparkle on a weak recording.
 - **Filters were tuned against measurements, not by eye:** false colour on white OSD text, edge sharpness, grain, and sparkle counted as isolated dots. An earlier sparkle measure counted picture edges too and hid a halving of real sparkle.
@@ -220,6 +220,8 @@ What was chosen, why, and what was measured or went wrong to settle it. The figu
 ### Signal and sync
 
 - **One noisy measurement never moves the line timing on its own.** Snapping to single edges made alternate lines shift left and right on weak signals. Outliers count only when four agree, and the tracking loop slows as the timing gets noisier.
+- **When sync is lost, the picture keeps scanning, as on an analog monitor.** For 3 s the lines go on at the last line rate, so a fade shows noise and whatever picture gets through instead of a frozen frame and then NO SIGNAL. These fields don't count as video in the stats.
+- **The search for sync is as tolerant of noise as the tracking.** It once wanted perfect sync pulses, and after a fade the picture stayed lost 0.4–0.8 s after the signal was back. Now a pulse may be partly broken by noise, but it must repeat on 3 of the next 4 lines.
 - **An out-of-place vertical sync needs a second one a field later.** In a deep fade, noise looks like vertical sync. Accepting it produced slivers of fields, up to 73 fields a second and a jumping picture.
 - **The channel scan picks the strongest channel with video, by power, not by SNR.** A neighbouring channel 8 MHz off reads a higher SNR than the right one.
 - **Frequency tracking only acts on strong, consistent readings** (SNR above 20 dB, three readings within 150 kHz). Below that the offset estimate is biased by noise and reflections, and it wandered ±300 kHz while walking around.

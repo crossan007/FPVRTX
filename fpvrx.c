@@ -208,9 +208,11 @@ static int g_timing = 0;    /* FPVRX_TIMING=1: per-stage latency breakdown on st
 static float fir[HIST];
 #define CHT 31              /* channel filter taps */
 #define CH_MARGIN 3.0e6     /* cutoff above the peak deviation (video sidebands) */
+#define FREE_S 3.0          /* after h-sync is lost, lines go on at the last rate this long (s) */
 #define VNONE 1000          /* sync_thr's vfree right after h-sync lock: no vertical phase yet */
 #define CH_LINES 100        /* lines per deviation measurement (~6.4 ms) */
 #define CH_HOLD 300         /* measurements (~2 s) a narrower cutoff must hold before it applies */
+#define CH_SNR 18.0         /* dB: below it a deviation measurement is skipped (noise reads as deviation) */
 /* The channel filter's cutoff, set by sync_thr from the measured deviation: ch_new applies from
    block ch_seq on, ch_old before it. ch_seq is always a block no worker can have taken yet, so
    which block gets which filter doesn't depend on thread timing. Guarded by mx. */
@@ -928,9 +930,13 @@ static void *sync_thr(void *arg)
     int outl = 0, vfree = VNONE, fpar = 0;
     double oe[8] = { 0 }, ev = 0;
     int vrun = 0, vend = 0;     /* lines flagged as vsync in a row: so far, in the run that just ended */
+    /* free-run: once h-sync is lost, lines (and fields, coasting) go on at the last line rate for
+       FREE_S, as an analog monitor's scan does, so a fade shows as noise and whatever picture gets
+       through instead of a frozen frame and then NO SIGNAL; the hunt runs meanwhile */
+    long frun = 0;              /* free-run lines left */
     long lnum = 0, vcand = -1000;   /* lines tracked; where the last unconfirmed early vsync ended */
     double ch_pk = -1;          /* smoothed peak deviation, Hz (-1 = not measured yet) */
-    double cm_tip = 0, cm_blank = 0; long cm_n = 0;   /* levels gathered for the next measurement */
+    double cm_tip = 0, cm_blank = 0, cm_tv = 0; long cm_n = 0, cm_tn = 0;   /* levels and sync-tip noise gathered for the next measurement */
     /* unlocked: polarity tries and the hunt's levels each look at PW samples, so once per PW
        samples is enough; per (smaller) block they cost more than real time on noise */
     long pol_at = -PW, pct_at = -1;
@@ -989,12 +995,20 @@ static void *sync_thr(void *arg)
                smoothed (~10 measurements). */
             /* not while the ADC clips (>0.1% of samples): the levels are distorted, and at startup
                (22% clipped, before the AGC caught up) it opened to +-7.5 MHz for 2 s */
-            if (locked && lm.clip * 1000 <= lm.nsamp * 2) { cm_tip += lm.tip; cm_blank += lm.blank; cm_n += lm.lvln; }
-            else cm_tip = cm_blank = cm_n = 0;
+            if (locked && lm.clip * 1000 <= lm.nsamp * 2) { cm_tip += lm.tip; cm_blank += lm.blank; cm_n += lm.lvln; cm_tv += lm.tipvar; cm_tn += lm.tipn; }
+            else { cm_tip = cm_blank = cm_tv = 0; cm_n = cm_tn = 0; }
             if (C.chan_bw > 0 && cm_n >= CH_LINES) {
                 double tp = cm_tip / cm_n, bl = cm_blank / cm_n, sp = bl - tp;
-                cm_tip = cm_blank = cm_n = 0;
-                if (sp > 0) {
+                /* Only on a strong signal (SNR as ctl_thr's estimate): a transmitter's deviation
+                   doesn't change, and in fades the levels read wide. On two fade captures the filter
+                   opened to +-7.5-8 MHz near the noise floor and stayed so ~2 s after the signal came
+                   back. At 4-10 dB 10-18% of measurements read > 3.3 MHz (true 2.3-2.5); a poor lock
+                   read the sync span 1.2-1.8x too large, which inflates this SNR, up to 16 dB. Below
+                   the gate from the start (the noisy synthetic bars, 13 dB) the filter stays off. */
+                double snr = sp > 0 && cm_tn > 0
+                    ? 20 * log10(100.0 / (sqrt(fmax(cm_tv / cm_tn, 1e-12)) * 40.0 / sp)) : -99;
+                cm_tip = cm_blank = cm_tv = 0; cm_n = cm_tn = 0;
+                if (sp > 0 && snr >= CH_SNR) {
                     double pk = fmax(fabs(tp), fabs(bl + 2.5 * sp)) * C.fs / (2 * M_PI);
                     ch_pk = ch_pk < 0 ? pk : ch_pk + 0.1 * (pk - ch_pk);
                     sy_chpk = ch_pk;
@@ -1054,31 +1068,54 @@ static void *sync_thr(void *arg)
             if (from < acc_base + 2) from = acc_base + 2;
             long to = end - (long)(5.2 * Lin);
             double x = (to > from) ? hunt(from, to, thr) : -1;
-            if (x < 0) { hunt_from = to; continue; }
-            /* the hunt's threshold (from the percentiles) sits near blanking with a bright picture,
-               where noise on the front porch crosses it 1 us early: take the edge again at the
-               tracker's mid-sync threshold */
-            tip = mean_range(x, 0.6, 4.0);
-            blank = mean_range(x, 5.0, 9.0);
-            double x2 = find_edge(x, W, (float)((tip + blank) / 2));
-            if (x2 >= 0) {
-                x = x2;
+            if (x < 0) {
+                hunt_from = to;
+                if (frun <= 0) continue;
+            } else {
+                /* the hunt's threshold (from the percentiles) sits near blanking with a bright
+                   picture, where noise on the front porch crosses it 1 us early: take the edge
+                   again at the tracker's mid-sync threshold */
                 tip = mean_range(x, 0.6, 4.0);
                 blank = mean_range(x, 5.0, 9.0);
+                double x2 = find_edge(x, W, (float)((tip + blank) / 2));
+                if (x2 >= 0) {
+                    x = x2;
+                    tip = mean_range(x, 0.6, 4.0);
+                    blank = mean_range(x, 5.0, 9.0);
+                }
+                /* free-running lines already went out past it: go on from the first line start
+                   after them, whole lines on (so no line goes out twice) */
+                if (frun > 0 && x < t) x += ceil((t - x) / Lin) * Lin;
+                locked = 1; miss = 0; t = x; L = Lin; frun = 0;
+                vfree = VNONE;          /* the line count's vertical phase is arbitrary now */
+                pct_at = -1;            /* fresh levels for the next hunt */
+                st_relock++;
             }
-            locked = 1; miss = 0; t = x; L = Lin;
-            vfree = VNONE;              /* the line count's vertical phase is arbitrary now */
-            pct_at = -1;                /* fresh levels for the next hunt */
-            st_relock++;
         }
 
-        while (locked && t + 2 * L + W + 16 < end) {
+        while ((locked || frun > 0) && t + 2 * L + W + 16 < end) {
             sy_line_tarr = blk_tarr > 0 ? blk_tarr - (end - t) / C.fs : 0;
             sy_line_ts = t / C.fs;
             /* line-locked resample to 910 samples, normalised to IRE (blank=0, sync=-40) */
             float scale = (float)(40.0 / (blank - tip));
             double step = L / SPL;
             for (int n = 0; n < SPL; n++) line[n] = (float)((interp(t + n * step) - blank) * scale);
+
+            if (!locked) {
+                /* free-run: no vsync, levels or noise statistics from noise; fields coast */
+                lnum++;
+                if (cf && fline < FLINES) memcpy(cf->v[fline], line, sizeof line);
+                if (++fline >= 271) {
+                    emit_field(cf, fline);
+                    fpar ^= 1;
+                    cf = acquire_field(fpar);
+                    fline = 7;
+                    vfree++;            /* not counted in st_fields: they aren't video */
+                }
+                t += L;
+                frun--;
+                continue;
+            }
 
             double lt = mean_range(t, 0.6, 4.0), lb = mean_range(t, 5.0, 9.0);
 
@@ -1185,7 +1222,11 @@ static void *sync_thr(void *arg)
             } else {
                 t = p;
                 st_miss++;
-                if (++miss > 40) { locked = 0; hunt_from = t; }
+                if (++miss > 40) {
+                    locked = 0; hunt_from = t;
+                    frun = (long)(FREE_S * C.fs / Lin);
+                    in_v = vrun = 0;
+                }
             }
             st_lines++;
             if (g_debug > 1) fprintf(stderr, "T %.4f %d\n", t, in_v);
