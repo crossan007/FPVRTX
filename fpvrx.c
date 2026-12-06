@@ -850,7 +850,8 @@ static void render_status(uint8_t *img, int W, int H, const ui_t *u)
     ui_row_color(u->col[0], &r, &g, &b);
     draw_text(img, W, H, (W - text_w(u->row[0], &FS)) / 2, cy - 30 - FS.h, u->row[0], &FS, r, g, b);
     ui_row_color(u->col[1], &r, &g, &b);
-    draw_text(img, W, H, (W - text_w(u->row[1], &FL)) / 2, cy, u->row[1], &FL, r, g, b);
+    const font_t *cf = text_w(u->row[1], &FL) <= W - 60 ? &FL : &FS;
+    draw_text(img, W, H, (W - text_w(u->row[1], cf)) / 2, cy + (FL.h - cf->h) / 2, u->row[1], cf, r, g, b);
     ui_row_color(u->col[2], &r, &g, &b);
     draw_text(img, W, H, (W - text_w(u->row[2], &FS)) / 2, cy + FL.h + 30, u->row[2], &FS, r, g, b);
     if (u->progress >= 0) {
