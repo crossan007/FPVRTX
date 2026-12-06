@@ -51,6 +51,7 @@ typedef struct {
     int weave, chroma_avg, swap, nulout, snap_frame, quiet, comb;   /* weave: 0 adaptive, 1 weave, 2 bob */
     float core_k;         /* comb detail coring threshold, x noise sigma */
     float tnr;            /* temporal noise reduction: weight of the running average where still (0 = off) */
+    double chan_bw;       /* channel filter before the FM detector: low-pass cutoff, Hz (0 = off) */
     const char *snap;
     /* live HackRF */
     double freq;          /* Hz; 0 = read stdin */
@@ -63,7 +64,7 @@ static cfg_t C = {
     .fs = 20e6, .vid_bw = 4.6e6, .sat = 1.0, .black = 7.5, .white = 100.0, .tint = 0,
     .taps = 49, .workers = 4, .decoders = 2, .invert = -1, .colour = 1,
     .vstart = 20, .vlines = 240, .hstart = 148, .width = 740,
-    .weave = 0, .chroma_avg = 1, .comb = 1, .core_k = 2.0f, .tnr = 0.7f, .swap = 0, .nulout = 0, .snap_frame = -1, .quiet = 0,
+    .weave = 0, .chroma_avg = 1, .comb = 1, .core_k = 2.0f, .tnr = 0.7f, .chan_bw = 5.5e6, .swap = 0, .nulout = 0, .snap_frame = -1, .quiet = 0,
     .snap = NULL,
     .freq = 0, .lna = 32, .vga = 30, .amp = 1, .auto_freq = 1, .auto_gain = 1,
     .center_ire = 40, .rms_target = 40, .deadband = 150e3,
@@ -157,6 +158,7 @@ typedef struct {
     long clip;     /* samples at the ADC rails */
     long seq;
     int state;
+    double chfc;   /* channel filter cutoff for this block, Hz (0 = off): chan_for(seq) when taken */
     double tarr;   /* when the block's last sample arrived over USB (monotonic s; 0 = unknown) */
     double t_rd, t_d0, t_d1;   /* FPVRX_TIMING: read from the ring, demod start / end */
 } slot_t;
@@ -194,6 +196,13 @@ static int g_live = 0;      /* real-time input: the HackRF, or --replay (a file 
 static int g_replay = 0, rp_eof = 0;
 static int g_timing = 0;    /* FPVRX_TIMING=1: per-stage latency breakdown on stderr */
 static float fir[HIST];
+#define CHT 31              /* channel filter taps */
+#define CH_MARGIN 3.0e6     /* cutoff above the peak deviation (video sidebands) */
+/* The channel filter's cutoff, set by sync_thr from the measured deviation: ch_new applies from
+   block ch_seq on, ch_old before it. ch_seq is always a block no worker can have taken yet, so
+   which block gets which filter doesn't depend on thread timing. Guarded by mx. */
+static double ch_old = 0, ch_new = 0;
+static long ch_seq = 0;
 
 /* stats (approximate; read racily by the stats loop) */
 static volatile long st_blocks = 0, st_fields = 0, st_fdrop = 0, st_relock = 0, st_rwait = 0;
@@ -232,8 +241,56 @@ static void design_fir(void)
     for (int j = 0; j < T; j++) fir[j] = (float)(fir[j] / sum);
 }
 
+/* Channel filter: without it the FM detector sees the whole 20 MHz of noise while the user's VTX
+   needs ~11. Measured (Dec 2026, on three weak dumps, --tnr 0): isolated sparkle -13..-26%
+   overall and about halved in the worst stretches, up to 4 more frames per 2 s kept through
+   fades; on drone-good no loss of detail at +-5.5 MHz (+-5 starts to shimmer the OSD text) and
+   less false colour. Fewer taps (23) or centring it on the carrier made no difference; a tracking
+   filter (a narrow band following the carrier) did no better. The cutoff can't be fixed: a
+   wider-deviation transmitter (the synthetic tests use +-6 MHz) loses its colour, so sync_thr
+   sets it from the measured deviation (peak + CH_MARGIN, at least --chan-bw, off above 8 MHz). */
+static void chan_design(float *h, double fc)
+{
+    double f = fc / C.fs, sum = 0;
+    for (int j = 0; j < CHT; j++) {
+        double n = j - (CHT - 1) / 2;
+        double s = (n == 0) ? 2 * f : sin(2 * M_PI * f * n) / (M_PI * n);
+        h[j] = (float)(s * (0.54 - 0.46 * cos(2 * M_PI * j / (CHT - 1))));
+        sum += h[j];
+    }
+    for (int j = 0; j < CHT; j++) h[j] = (float)(h[j] / sum);
+}
+
 /* FM discriminator + DC removal + video low-pass for one block. */
-static void demod(slot_t *s, float *I, float *Q, float *ph)
+/* causal FIR of x (length N) into y, from sample CHT-1 on. 16 outputs stay in two 8-float
+   registers over all taps (gcc vector extensions; plain SSE without AVX): the simple loop that
+   stores the outputs after every tap took 2.3 ms per block, this ~0.5. */
+typedef float v8f __attribute__((vector_size(32)));
+static void chan_filter(const float *chf, const float *x, float *y, int N)
+{
+    int k = CHT - 1;
+    for (; k + 16 <= N; k += 16) {
+        v8f a0 = { 0 }, a1 = { 0 };
+        const float *s = x + k - (CHT - 1);
+        for (int j = 0; j < CHT; j++) {
+            v8f x0, x1;
+            memcpy(&x0, s + j, sizeof x0);
+            memcpy(&x1, s + j + 8, sizeof x1);
+            a0 += chf[j] * x0;
+            a1 += chf[j] * x1;
+        }
+        memcpy(y + k, &a0, sizeof a0);
+        memcpy(y + k + 8, &a1, sizeof a1);
+    }
+    for (; k < N; k++) {
+        float a = 0;
+        for (int j = 0; j < CHT; j++) a += chf[j] * x[k - (CHT - 1) + j];
+        y[k] = a;
+    }
+    for (k = 0; k < CHT - 1; k++) y[k] = x[k];          /* not used: before the video FIR's reach */
+}
+
+static void demod(slot_t *s, float *I, float *Q, float *ph, float *If, float *Qf, const float *chf)
 {
     const int N = BLK + HIST;
     const int8_t *r = s->raw;
@@ -248,6 +305,16 @@ static void demod(slot_t *s, float *I, float *Q, float *ph)
     s->clip = cl;
     float di = (float)si / N, dq = (float)sq / N;
     for (int i = 0; i < N; i++) { I[i] = r[2 * i] - di; Q[i] = r[2 * i + 1] - dq; }
+    if (chf) {
+        chan_filter(chf, I, If, N);
+        chan_filter(chf, Q, Qf, N);
+    } else {
+        /* the same delay as the filter's, so switching it on or off doesn't shift the line timing */
+        const int D = (CHT - 1) / 2;
+        memcpy(If, I, sizeof(float) * D); memcpy(If + D, I, sizeof(float) * (N - D));
+        memcpy(Qf, Q, sizeof(float) * D); memcpy(Qf + D, Q, sizeof(float) * (N - D));
+    }
+    I = If; Q = Qf;
     ph[0] = 0;
     for (int i = 1; i < N; i++) {
         float re = I[i] * I[i - 1] + Q[i] * Q[i - 1];
@@ -453,6 +520,10 @@ static void *worker_thr(void *arg)
     float *I = malloc(sizeof(float) * (BLK + HIST));
     float *Q = malloc(sizeof(float) * (BLK + HIST));
     float *ph = malloc(sizeof(float) * (BLK + HIST));
+    float *If = malloc(sizeof(float) * (BLK + HIST));
+    float *Qf = malloc(sizeof(float) * (BLK + HIST));
+    float chf[CHT];
+    double chfc = 0;
     for (;;) {
         slot_t *s = NULL;
         pthread_mutex_lock(&mx);
@@ -460,7 +531,9 @@ static void *worker_thr(void *arg)
             if (quit) break;
             slot_t *c = &slots[next_work % NSLOT];
             if (c->state == S_FILLED && c->seq == next_work) {
-                s = c; c->state = S_BUSY; next_work++; break;
+                s = c; c->state = S_BUSY; next_work++;
+                s->chfc = s->seq >= ch_seq ? ch_new : ch_old;
+                break;
             }
             if (eof_in && next_work >= blocks_read) break;
             pthread_cond_wait(&cv, &mx);
@@ -468,14 +541,16 @@ static void *worker_thr(void *arg)
         pthread_mutex_unlock(&mx);
         if (!s) break;
         if (g_timing) s->t_d0 = mono_now();
-        demod(s, I, Q, ph);
+        if (s->chfc > 0 && s->chfc != chfc) chan_design(chf, s->chfc);
+        if (s->chfc > 0) chfc = s->chfc;
+        demod(s, I, Q, ph, If, Qf, s->chfc > 0 ? chf : NULL);
         if (g_timing) s->t_d1 = mono_now();
         pthread_mutex_lock(&mx);
         s->state = S_DONE;
         wake();
         pthread_mutex_unlock(&mx);
     }
-    free(I); free(Q); free(ph);
+    free(I); free(Q); free(ph); free(If); free(Qf);
     return NULL;
 }
 
@@ -691,6 +766,7 @@ static void *sync_thr(void *arg)
     int outl = 0, vfree = 2, fpar = 0;
     double oe[8] = { 0 }, ev = 0;
     int vrun = 0;
+    double ch_pk = -1;          /* smoothed peak deviation, Hz (-1 = not measured yet) */
     const double W = 1.5e-6 * C.fs;
     field_t *cf = acquire_field(0);
     float line[SPL];
@@ -738,6 +814,30 @@ static void *sync_thr(void *arg)
             M.lines += lm.lines;
             sy_locked = locked;
             pthread_mutex_unlock(&mmx);
+            /* channel filter cutoff from the deviation: the larger of the sync tip and peak white
+               (100 IRE = blank + 2.5 x (blank - tip)), both relative to the LO, so an off-centre
+               carrier widens it too. Measured over a block's lines and smoothed (~10 blocks). */
+            if (C.chan_bw > 0 && locked && lm.lvln >= 50) {
+                double tp = lm.tip / lm.lvln, bl = lm.blank / lm.lvln, sp = bl - tp;
+                if (sp > 0) {
+                    double pk = fmax(fabs(tp), fabs(bl + 2.5 * sp)) * C.fs / (2 * M_PI);
+                    ch_pk = ch_pk < 0 ? pk : ch_pk + 0.1 * (pk - ch_pk);
+                    double want = round(fmax(C.chan_bw, ch_pk + CH_MARGIN) / 0.25e6) * 0.25e6;
+                    if (want > 8e6) want = 0;
+                    double was = -1;
+                    pthread_mutex_lock(&mx);
+                    if (s->seq >= ch_seq && ((want == 0) != (ch_new == 0) || fabs(want - ch_new) >= 0.5e6)) {
+                        was = ch_new;
+                        ch_old = ch_new; ch_new = want;
+                        ch_seq = s->seq + NSLOT;      /* every block before it is already in a slot */
+                    }
+                    pthread_mutex_unlock(&mx);
+                    if (was >= 0 && !C.quiet) {
+                        if (want > 0) logmsg("channel filter +-%.2f MHz (peak deviation %.1f MHz)\n", want / 1e6, ch_pk / 1e6);
+                        else logmsg("channel filter off (peak deviation %.1f MHz)\n", ch_pk / 1e6);
+                    }
+                }
+            }
             memset(&lm, 0, sizeof lm);
         }
         pthread_mutex_lock(&mx);
@@ -3288,7 +3388,9 @@ static void usage(void)
         "                    (1.75 .. 28 MHz; default: the sample rate, i.e. 20)\n"
         "  --fs HZ           input sample rate (20e6)\n"
         "  --bw HZ           video low-pass cutoff (4.6e6)\n"
-        "  --taps N          video FIR taps, odd, <=127 (49)\n"
+        "  --taps N          video FIR taps, odd, <=127 (49; <=97 with the channel filter)\n"
+        "  --chan-bw MHZ     channel filter before the FM detector, +-MHZ around the tuned frequency\n"
+        "                    (5.5; fewer FM clicks on weak signals; 0 = off)\n"
         "  --workers N       demod threads (4)\n"
         "  --decoders N      colour decode threads (2)\n"
         "  --field-threads N extra threads that split each field's decode and each frame's\n"
@@ -3327,7 +3429,7 @@ int main(int argc, char **argv)
         { "rms-target", 1, 0, 37 }, { "scan", 0, 0, 38 }, { "bands", 1, 0, 39 }, { "scan-only", 0, 0, 40 },
         { "dump-dir", 1, 0, 41 }, { "rec-dir", 1, 0, 42 }, { "record", 0, 0, 43 },
         { "rec-codec", 1, 0, 44 }, { "rec-osd", 0, 0, 45 }, { "rec-mode", 1, 0, 46 },
-        { "bb-filter", 1, 0, 48 }, { "no-comb", 0, 0, 49 }, { "comb-core", 1, 0, 50 }, { "deint", 1, 0, 51 }, { "auto-rescan", 0, 0, 52 }, { "replay", 0, 0, 53 }, { "field-threads", 1, 0, 54 }, { "tnr", 1, 0, 55 }, { 0, 0, 0, 0 } };
+        { "bb-filter", 1, 0, 48 }, { "no-comb", 0, 0, 49 }, { "comb-core", 1, 0, 50 }, { "deint", 1, 0, 51 }, { "auto-rescan", 0, 0, 52 }, { "replay", 0, 0, 53 }, { "field-threads", 1, 0, 54 }, { "tnr", 1, 0, 55 }, { "chan-bw", 1, 0, 56 }, { 0, 0, 0, 0 } };
     int do_scan = 0, scan_only = 0;
     int o;
     for (int n = 0; n < SPL; n++) { C4[n] = c4[n & 3]; S4[n] = s4[n & 3]; }
@@ -3384,6 +3486,7 @@ int main(int argc, char **argv)
             break;
         case 50: C.core_k = (float)atof(optarg); break;
         case 55: C.tnr = fminf(0.9f, fmaxf(0.f, (float)atof(optarg))); break;
+        case 56: C.chan_bw = atof(optarg) * 1e6; break;
         case 46:
             if (!strcmp(optarg, "clean") || !strcmp(optarg, "raw")) g_rec_mode = REC_CLEAN;
             else if (!strcmp(optarg, "stats")) g_rec_mode = REC_STATS;
@@ -3394,6 +3497,8 @@ int main(int argc, char **argv)
         }
     }
     if (C.taps > HIST - 1) C.taps = HIST - 1;
+    if (C.chan_bw > 0 && C.taps > HIST - CHT + 1) C.taps = (HIST - CHT + 1) | 1;   /* history both filters need */
+    if (C.chan_bw > 0 && C.chan_bw < 3e6) C.chan_bw = 3e6;
     if (C.workers < 1) C.workers = 1;
     if (C.decoders < 1) C.decoders = 1;
     if (C.hstart < 8) C.hstart = 8;

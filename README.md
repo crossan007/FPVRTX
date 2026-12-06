@@ -121,10 +121,11 @@ HackRF ─USB─> ring buffer ─> reader ─> 4 demod workers ─> sync ─> 2 
           controller (1 Hz): frequency centring, gain scan    AGC (10 Hz): gain from the ADC level
 ```
 
-The receiver itself adds about 11 ms of delay (the `lag` stat): samples are processed a USB transfer (6.55 ms) at a time, and each field's colour decoding, noise reduction and deinterlacing are split across 4 extra threads (`--field-threads`). `FPVRX_TIMING=1` shows where it goes.
+The receiver itself adds about 12 ms of delay (the `lag` stat): samples are processed a USB transfer (6.55 ms) at a time, and each field's colour decoding, noise reduction and deinterlacing are split across 4 extra threads (`--field-threads`). `FPVRX_TIMING=1` shows where it goes.
 
 1. **Demod** (per 131,072-sample block, one USB transfer from the HackRF, in parallel):
    - DC removal;
+   - channel filter: a low-pass just wide enough for the transmitter, so the FM detector sees less noise. On a weak signal that means fewer sparkles and fewer dropped frames in fades. The width follows the measured deviation: ±5.5 MHz for a typical VTX, wider for a wider one, and off when the signal needs nearly the whole band (`--chan-bw 0` turns it off);
    - FM discriminator (fast `atan2` of consecutive samples);
    - 49-tap 4.6 MHz video low-pass filter.
 2. **Sync:**
