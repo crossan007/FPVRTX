@@ -208,6 +208,7 @@ static int g_timing = 0;    /* FPVRX_TIMING=1: per-stage latency breakdown on st
 static float fir[HIST];
 #define CHT 31              /* channel filter taps */
 #define CH_MARGIN 3.0e6     /* cutoff above the peak deviation (video sidebands) */
+#define VNONE 1000          /* sync_thr's vfree right after h-sync lock: no vertical phase yet */
 #define CH_LINES 100        /* lines per deviation measurement (~6.4 ms) */
 #define CH_HOLD 300         /* measurements (~2 s) a narrower cutoff must hold before it applies */
 /* The channel filter's cutoff, set by sync_thr from the measured deviation: ch_new applies from
@@ -733,23 +734,54 @@ static void detect_polarity(long from, long to)
     if (!C.quiet) logmsg("polarity score +1: %.2f  -1: %.2f -> %+d\n", s1, s2, (int)pol);
 }
 
-/* hunt for h-sync lock in [from, to); returns sub-sample edge position or -1 */
+static int count_below(long i, float thr, int n)
+{
+    int c = 0;
+    for (int k = 0; k < n; k++) c += SA(i + k) < thr;
+    return c;
+}
+
+/* an h-sync pulse starting at the falling crossing i: mostly below for 3.5 us, and no more than
+   half below over the back porch, 6.5-9 us (the colour burst dips below the threshold at times;
+   a broad vsync pulse is low throughout). "Mostly", not "all": in a fade noise breaks the run,
+   and the hunt has to take back a signal the tracker (find_edge: 80%) could hold. */
+static int hpulse(long i, float thr)
+{
+    int wmin = (int)(3.5e-6 * C.fs), wmax = (int)(6.5e-6 * C.fs), wp = (int)(2.5e-6 * C.fs);
+    return count_below(i, thr, wmin) * 10 >= wmin * 8 && count_below(i + wmax, thr, wp) * 2 <= wp;
+}
+
+/* hunt for h-sync lock in [from, to); returns sub-sample edge position or -1. A pulse counts
+   only if 3 of the 4 lines after it have one too (each within 1.5 us of a line period on): noise
+   alone passes hpulse now and then, a lock on it costs 41 lines to drop, and meanwhile the real
+   pulses go unseen. The strict version (an unbroken 3.5-6.5 us run on two lines) missed ~1 s of
+   lockable signal after each fade on a live capture. The edge returned is the median of the
+   pulses' edges (taken back to the first line by whole lines): a noise dip just before an edge
+   passes hpulse too, and started the tracker 0.9 us early. Needs 4.1 lines beyond `to`. */
+static int cmp_double(const void *a, const void *b);
+
+static double xcross(long i, float thr)
+{
+    float a = SA(i - 1), b = SA(i);
+    return (double)(i - 1) + (double)(a - thr) / (a - b);   /* see find_edge */
+}
+
 static double hunt(long from, long to, float thr)
 {
-    int wmin = (int)(3.5e-6 * C.fs), wmax = (int)(6.5e-6 * C.fs);
+    long w = (long)ceil(1.5e-6 * C.fs);
     for (long i = from + 1; i < to; i++) {
-        if (!(SA(i - 1) >= thr && SA(i) < thr)) continue;
-        int w = run_below(i, thr, wmax + 1);
-        if (w < wmin || w > wmax) continue;
-        long j0 = i + (long)(0.98 * Lin), j1 = i + (long)(1.02 * Lin);
-        for (long j = j0; j <= j1; j++) {
-            if (SA(j - 1) >= thr && SA(j) < thr) {
-                int w2 = run_below(j, thr, wmax + 1);
-                if (w2 >= wmin && w2 <= wmax) {
-                    float a = SA(i - 1), b = SA(i);
-                    return (double)(i - 1) + (double)(a - thr) / (a - b);   /* see find_edge */
-                }
-            }
+        if (!(SA(i - 1) >= thr && SA(i) < thr) || !hpulse(i, thr)) continue;
+        double e[5];
+        int ok = 0;
+        e[0] = xcross(i, thr);
+        for (int k = 1; k <= 4 && ok + (5 - k) >= 3; k++) {
+            long c = i + (long)lround(k * Lin);
+            for (long j = c - w; j <= c + w; j++)
+                if (SA(j - 1) >= thr && SA(j) < thr && hpulse(j, thr)) { e[++ok] = xcross(j, thr) - k * Lin; break; }
+        }
+        if (ok >= 3) {
+            qsort(e, ok + 1, sizeof(double), cmp_double);
+            return (ok + 1) & 1 ? e[ok / 2] : (e[ok / 2] + e[ok / 2 + 1]) / 2;
         }
     }
     return -1;
@@ -839,7 +871,6 @@ static field_t *acquire_field(int parity)
 }
 
 static int g_debug = 0;
-static int cmp_double(const void *a, const void *b);
 
 static double sy_line_tarr = 0;   /* arrival time of the line the sync stage is on */
 static double sy_line_ts = 0;     /* and its position in the input (s) */
@@ -894,7 +925,7 @@ static void *sync_thr(void *arg)
     long cseq = 0;
     int locked = 0, miss = 0, in_v = 0, last_bf = 0, last_bs = 0, fline = 0;
     double t = 0, L = Lin, tip = 0, blank = 0, hunt_from = 0, wavg = 4.7e-6 * C.fs;
-    int outl = 0, vfree = 2, fpar = 0;
+    int outl = 0, vfree = VNONE, fpar = 0;
     double oe[8] = { 0 }, ev = 0;
     int vrun = 0, vend = 0;     /* lines flagged as vsync in a row: so far, in the run that just ended */
     long lnum = 0, vcand = -1000;   /* lines tracked; where the last unconfirmed early vsync ended */
@@ -1021,13 +1052,23 @@ static void *sync_thr(void *arg)
             float thr = (ptip + pmed) / 2;
             long from = (long)hunt_from;
             if (from < acc_base + 2) from = acc_base + 2;
-            long to = end - (long)(2.2 * Lin);
+            long to = end - (long)(5.2 * Lin);
             double x = (to > from) ? hunt(from, to, thr) : -1;
             if (x < 0) { hunt_from = to; continue; }
+            /* the hunt's threshold (from the percentiles) sits near blanking with a bright picture,
+               where noise on the front porch crosses it 1 us early: take the edge again at the
+               tracker's mid-sync threshold */
+            tip = mean_range(x, 0.6, 4.0);
+            blank = mean_range(x, 5.0, 9.0);
+            double x2 = find_edge(x, W, (float)((tip + blank) / 2));
+            if (x2 >= 0) {
+                x = x2;
+                tip = mean_range(x, 0.6, 4.0);
+                blank = mean_range(x, 5.0, 9.0);
+            }
             locked = 1; miss = 0; t = x; L = Lin;
+            vfree = VNONE;              /* the line count's vertical phase is arbitrary now */
             pct_at = -1;                /* fresh levels for the next hunt */
-            tip = mean_range(t, 0.6, 4.0);
-            blank = mean_range(t, 5.0, 9.0);
             st_relock++;
         }
 
@@ -1056,16 +1097,20 @@ static void *sync_thr(void *arg)
             } else {
                 if (in_v) {
                     /* vsync just ended: this is line 7 of the new field. Flywheel: a real
-                       vsync arrives ~line 269 of the old count, so ignore early ones (noise).
-                       Once vertical lock has been lost for a couple of fields, take an early one
-                       only if another came one field (260-265 lines) before it: in a deep fade
-                       noise flags runs of 2-8 lines, like a real vsync's 3-4, and taking any of
-                       them made slivers of 12-56 lines, 65-73 fields/s and a jumping picture. */
+                       vsync ends at line 269 or 270 of the old count, so take one from 266 on and
+                       ignore earlier ones (noise). The window opened at 255 once: in deep fades
+                       noise ended fields at 255-265, the real vsync then fell past the coast at
+                       271, and after a few coasted fields a re-phase cut a sliver: the picture
+                       jumped. After a missed vsync (a coasted field), take an early one only if
+                       another came one field (260-265 lines) before it: noise flags runs of 2-8
+                       lines, like a real vsync's 3-4, and taking any of them made slivers of 12-56
+                       lines and 65-73 fields/s. (Waiting for two missed vsyncs took 3 fields,
+                       ~50 ms, to re-phase when a signal came back; one takes 2.) */
                     in_v = 0;
-                    int take = fline >= 255;
-                    if (!take && vfree >= 2 && vend >= 2) {
+                    int take = fline >= 266 || (vfree == VNONE && vend >= 2);
+                    if (!take && vend >= 2) {
                         long d = lnum - vcand;
-                        take = d >= 260 && d <= 265;    /* one field after the last candidate */
+                        take = vfree >= 1 && d >= 260 && d <= 265;  /* one field after the last candidate */
                         vcand = lnum;
                     }
                     if (take) {
