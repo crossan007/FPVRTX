@@ -28,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -35,6 +36,8 @@
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
+
+#include "display.h"
 
 #define BLK    (1 << 17)   /* complex samples per block: one libhackrf USB transfer (256 KiB,
                                6.55 ms). Smaller blocks cut the lag; below a transfer they gain
@@ -104,6 +107,26 @@ extern const char *hackrf_error_name(int);
 
 static hackrf_device *hdev = NULL;
 static volatile sig_atomic_t g_stop = 0;
+
+/* --window: the native Wayland window (display.c); NULL = frames go to stdout */
+static disp_t *g_disp = NULL;
+static int g_win = 0, g_win_fs = 0, g_win_h = 720, g_win_gl = 0;
+static const char *g_win_title = "fpvrx";
+static int key_pfd[2] = { -1, -1 };     /* keys typed into the windows, for key_thr */
+#define KEY_FLASH_CLOSED 1
+
+static void post_key(int c)
+{
+    unsigned char b = (unsigned char)c;
+    if (key_pfd[1] >= 0 && write(key_pfd[1], &b, 1) < 0) { /* full: drop the key */ }
+}
+static void on_win_key(void *u, int c)
+{
+    (void)u;
+    if (c == DISP_CLOSE) g_stop = 1;      /* directly: key_thr only starts after the startup scan */
+    post_key(c == DISP_CLOSE ? 'q' : c);
+}
+static void on_flash_key(void *u, int c) { (void)u; post_key(c == DISP_CLOSE ? KEY_FLASH_CLOSED : c); }
 
 static double mono_now(void)
 {
@@ -1536,7 +1559,7 @@ static void rec_side_open(void)
     if (rec_csvf) {
         setvbuf(rec_csvf, NULL, _IOLBF, 0);
         fputs("time,unix_time,freq_mhz,channel,offset_khz,locked,fps_out,fields_per_s,snr_db,rms,clip,"
-              "dbm,amp,lna,vga,bb_filter_mhz,chan_filter_mhz,peak_dev_mhz,burst_ire,lag_ms,ovf,gain_scan\n", rec_csvf);
+              "dbm,amp,lna,vga,bb_filter_mhz,chan_filter_mhz,peak_dev_mhz,burst_ire,lag_ms,disp_ms,ovf,gain_scan\n", rec_csvf);
     }
     pthread_mutex_unlock(&slmx);
 }
@@ -1858,7 +1881,8 @@ typedef struct { double dt, tau, spread, fit; int nblk, x0, y0, x1, y1; } lat_cl
 typedef struct { int n, ok; lat_cl_t c[LAT_NC]; } lat_res_t;
 static lat_res_t lat_res;                  /* latest result; c[0] is the direct view */
 static pthread_mutex_t latmx = PTHREAD_MUTEX_INITIALIZER;   /* lat_lum/lat_tf/lat_nf/lat_res */
-static pid_t lat_pid = 0;                  /* the flash window's ffplay */
+static disp_t *lat_disp = NULL;            /* the flash window (display.c) */
+static pid_t lat_pid = 0;                  /* or, without Wayland, ffplay's */
 static int lat_fd = -1;                    /* pipe to it */
 static pthread_t lat_ft;
 static volatile int lat_frun = 0;          /* flash thread running */
@@ -2145,19 +2169,23 @@ static void *lat_thr(void *arg)
     return NULL;
 }
 
-/* writes the flash sequence to the flash window's ffplay, one state per LAT_STEP */
+/* shows the flash sequence in the flash window (ours, or ffplay's without Wayland), one state per LAT_STEP */
 static void *lat_flash_thr(void *arg)
 {
     (void)arg;
     enum { SZ = 32 };
-    uint8_t img[SZ * SZ];
+    uint8_t img[SZ * SZ * 3];
     for (long k = 0; lat_frun; k++) {
         double due = lat_t0 + k * LAT_STEP;
         struct timespec ts = { (time_t)due, (long)((due - floor(due)) * 1e9) };
         clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL);
         if (!lat_frun) break;
         memset(img, lat_state(k) ? 255 : 0, sizeof img);
-        if (!write_full(lat_fd, img, sizeof img)) {
+        if (lat_disp) {                       /* closing the window comes back through on_flash_key */
+            if (disp_present(lat_disp, img, 0) < 0) break;
+            continue;
+        }
+        if (!write_full(lat_fd, img, SZ * SZ)) {
             logmsg("lat  flash window closed: latency test off\n");
             lat_on = 0;
             break;
@@ -2169,7 +2197,8 @@ static void *lat_flash_thr(void *arg)
 /* close the flash window: also after the user closed it (the flash thread then stopped by itself) */
 static void lat_flash_stop(void)
 {
-    if (lat_fd >= 0 || lat_pid > 0) { lat_frun = 0; pthread_join(lat_ft, NULL); }
+    if (lat_fd >= 0 || lat_pid > 0 || lat_disp) { lat_frun = 0; pthread_join(lat_ft, NULL); }
+    if (lat_disp) { disp_close(lat_disp); lat_disp = NULL; }
     if (lat_fd >= 0) { close(lat_fd); lat_fd = -1; }
     if (lat_pid > 0) { kill(lat_pid, SIGTERM); waitpid(lat_pid, NULL, 0); lat_pid = 0; }
 }
@@ -2189,6 +2218,8 @@ static void lat_set(int on)
     memset(&lat_res, 0, sizeof lat_res);
     pthread_mutex_unlock(&latmx);
     if (lat_file || !hdev) { lat_t0 = lat_t0_opt; lat_on = 1; return; }
+    lat_disp = disp_open("fpvrx latency flash", 32, 32, 480, 0, on_flash_key, NULL, logmsg);
+    if (lat_disp) goto started;
     int pfd[2];
     if (pipe(pfd)) { logmsg("lat  pipe: %s\n", strerror(errno)); return; }
     pid_t pid = fork();
@@ -2207,6 +2238,7 @@ static void lat_set(int on)
     close(pfd[0]);
     if (pid < 0) { close(pfd[1]); logmsg("lat  fork: %s\n", strerror(errno)); return; }
     lat_pid = pid; lat_fd = pfd[1];
+started:
     lat_t0 = mono_now() + 0.2;
     lat_frun = 1;
     pthread_create(&lat_ft, NULL, lat_flash_thr, NULL);
@@ -2327,6 +2359,11 @@ static void draw_rx_osd(uint8_t *img, int W, int H, double fps, double lat, doub
     stat_col(c, &nc, "SNR", 0, "%.1fdB", ct_snr);
     stat_col(c, &nc, "FPS", 0, "%.1f", fps);
     if (lat > 0) stat_col(c, &nc, "LAG", 0, "%.0fms", lat * 1e3); else stat_col(c, &nc, "LAG", 0, "--");
+    if (g_disp) {           /* the window: committed -> on screen (the compositor's report) */
+        disp_stats_t ds;
+        disp_stats(g_disp, &ds);
+        if (ds.delay > 0) stat_col(c, &nc, "DISP", 0, "%.0fms", ds.delay * 1e3); else stat_col(c, &nc, "DISP", 0, "--");
+    }
     if (ct_phase) stat_col(c, &nc, "GAIN", 1, "SCAN");     /* gain scan: yellow, as it steps LNA/VGA */
     else stat_col(c, &nc, "AMP", 0, "%s", cur_amp ? "ON" : "OFF");
     stat_col(c, &nc, "LNA", ct_phase != 0, "%d", cur_lna);
@@ -2714,6 +2751,18 @@ static void tnr_field(uint8_t *rgb, int W, int NL, int parity, long seq)
     a->seq = seq;
 }
 
+/* a finished frame to the window, or to stdout; with --tee to both (`fpvrx --window --tee | ffplay`
+   shows both, for an A/B with the latency test); 0 = the reader of stdout has gone */
+static int g_tee = 0;
+static int out_frame(const uint8_t *frame, size_t n, double tref)
+{
+    if (g_disp) {
+        disp_present(g_disp, frame, tref);
+        if (!g_tee) return 1;
+    }
+    return C.nulout || write_full(1, frame, n);
+}
+
 static void *writer_thr(void *arg)
 {
     (void)arg;
@@ -2770,7 +2819,7 @@ static void *writer_thr(void *arg)
             if (now - last_status < 1.0 / 30) continue;
             last_status = now;
             render_status(frame, W, H, &u);
-            if (!C.nulout && !write_full(1, frame, (size_t)H * rowb)) {
+            if (!out_frame(frame, (size_t)H * rowb, 0)) {
                 pthread_mutex_lock(&mx); quit = 1; wake(); pthread_mutex_unlock(&mx);
                 break;
             }
@@ -2816,7 +2865,7 @@ static void *writer_thr(void *arg)
         const double tosd = g_timing ? mono_now() : 0;
 
         if (C.snap && nout == C.snap_frame) write_ppm(C.snap, frame, W, H);
-        if (!C.nulout && !write_full(1, frame, (size_t)H * rowb)) {
+        if (!out_frame(frame, (size_t)H * rowb, ftarr)) {
             pthread_mutex_lock(&mx);
             quit = 1;
             wake();
@@ -2825,7 +2874,8 @@ static void *writer_thr(void *arg)
         }
         nout++;
         /* frame rate, and how far behind live the frame was when handed to the display:
-           USB arrival of its last line -> written to the pipe (ffplay adds ~1-2 frames) */
+           USB arrival of its last line -> committed to the window, or written to the pipe
+           (the window's own share is the DISP stat; ffplay's isn't known) */
         double now = mono_now();
         if (ftarr > 0) { double l = now - ftarr; lat = lat > 0 ? lat + 0.1 * (l - lat) : l; }
         if (g_timing && ftarr > 0) {
@@ -2833,7 +2883,7 @@ static void *writer_thr(void *arg)
             enum { NST = 12 };
             static const char *nm[NST] = {
                 "block fill", "usb+ring", "queue->demod", "demod", "in-order+sync", "->decoder",
-                "decode", "->writer", "deinterlace", "osd+rec", "pipe write", "TOTAL" };
+                "decode", "->writer", "deinterlace", "osd+rec", "present/pipe", "TOTAL" };
             const double ev[NST + 1] = { fst[0], fst[1], fst[2], fst[3], fst[4], fst[5], fst[6], fst[7],
                                          tw0, tdei, tosd, now, 0 };
             static double sum[NST], mxv[NST], t_rep = 0;
@@ -2851,6 +2901,19 @@ static void *writer_thr(void *arg)
                 for (int i = 0; i < NST; i++)
                     o += snprintf(out + o, sizeof out - o, "%s %s %.1f/%.1f", i ? "," : "", nm[i], sum[i] / cnt * 1e3, mxv[i] * 1e3);
                 logmsg("%s\n", out);
+                if (g_disp) {               /* the compositor's side: committed -> on screen */
+                    static disp_stats_t p0;
+                    disp_stats_t ds;
+                    disp_stats(g_disp, &ds);
+                    logmsg("display: on screen %.1f ms after the commit, %.1f ms after the USB arrival; "
+                           "refresh %.2f ms; %ld shown, %ld replaced before shown, %ld dropped; %dx%d%s, %s, %s%s\n",
+                           ds.delay * 1e3, ds.age * 1e3, ds.refresh * 1e3, ds.shown - p0.shown,
+                           ds.replaced - p0.replaced, ds.dropped - p0.dropped, ds.win_w, ds.win_h,
+                           ds.fullscreen ? " fullscreen" : "", ds.gl ? "GPU" : "shm",
+                           ds.flags & 1 ? "at the refresh" : "mid-refresh (tearing)",
+                           ds.flags & 8 ? ", scanned out directly" : ", composited");
+                    p0 = ds;
+                }
                 memset(sum, 0, sizeof sum); memset(mxv, 0, sizeof mxv); cnt = 0; t_rep = now;
             }
         }
@@ -3202,30 +3265,48 @@ static void tty_restore(void)
     if (tio_raw) { tcsetattr(0, TCSANOW, &tio_saved); tio_raw = 0; }
 }
 
+/* One key, from the terminal or a window. Runs on key_thr only, so keys never race each other
+   (the windows' event threads post theirs through key_pfd). */
+static void handle_key(int c)
+{
+    if (c == 'd' || c == 'D' || c == '\n' || c == '\r') { if (dbuf) dump_req = 1; }
+    else if (c == 's' || c == 'S') g_stats = (g_stats + 1) % 3;
+    else if ((c == 'l' || c == 'L') && hdev) lat_set(!lat_on);
+    else if (c == KEY_FLASH_CLOSED) {
+        if (lat_on) { logmsg("lat  flash window closed: latency test off\n"); lat_set(0); }
+    }
+    else if ((c == 'f' || c == 'F') && g_disp) disp_fullscreen(g_disp, -1);
+    else if (c == 27 && g_disp) disp_fullscreen(g_disp, 0);
+    else if ((c == 'b' || c == 'B') && hdev) {
+        /* A/B the baseband filter; ctl_thr keeps the average SNR of each setting */
+        apply_bbf(cur_bbf > 17.5e6 ? 15e6 : 20e6);
+        bbf_gen++;
+        if (!C.quiet) logmsg("baseband filter -> %.0f MHz\n", cur_bbf / 1e6);
+    }
+    else if (c == 'q' || c == 'Q' || c == 3) g_stop = 1;     /* 3: Ctrl-C in a window */
+    else if (hdev && (c == '[' || c == ']')) chan_req = c == ']' ? 1 : -1;
+    else if (hdev && (c == '{' || c == '}')) chan_req = c == '}' ? 2 : -2;
+    else if (hdev && (c == 'c' || c == 'C')) chan_req = 3;
+    else if (hdev && (c == 'a' || c == 'A')) {
+        g_auto_rescan = !g_auto_rescan;
+        logmsg("auto-rescan on signal loss %s\n", g_auto_rescan ? "ON" : "off");
+    }
+    else if ((c == 'r' || c == 'R') && g_rec_dir) {
+        rec_set(!rec_want);
+    }
+}
+
+/* keys from the terminal (when it's ours) and from the windows */
 static void *key_thr(void *arg)
 {
-    (void)arg;
-    char c;
-    while (!g_stop && read(0, &c, 1) == 1) {
-        if (c == 'd' || c == 'D' || c == '\n' || c == '\r') { if (dbuf) dump_req = 1; }
-        else if (c == 's' || c == 'S') g_stats = (g_stats + 1) % 3;
-        else if ((c == 'l' || c == 'L') && hdev) lat_set(!lat_on);
-        else if ((c == 'b' || c == 'B') && hdev) {
-            /* A/B the baseband filter; ctl_thr keeps the average SNR of each setting */
-            apply_bbf(cur_bbf > 17.5e6 ? 15e6 : 20e6);
-            bbf_gen++;
-            if (!C.quiet) logmsg("baseband filter -> %.0f MHz\n", cur_bbf / 1e6);
-        }
-        else if (c == 'q' || c == 'Q') g_stop = 1;
-        else if (hdev && (c == '[' || c == ']')) chan_req = c == ']' ? 1 : -1;
-        else if (hdev && (c == '{' || c == '}')) chan_req = c == '}' ? 2 : -2;
-        else if (hdev && (c == 'c' || c == 'C')) chan_req = 3;
-        else if (hdev && (c == 'a' || c == 'A')) {
-            g_auto_rescan = !g_auto_rescan;
-            logmsg("auto-rescan on signal loss %s\n", g_auto_rescan ? "ON" : "off");
-        }
-        else if ((c == 'r' || c == 'R') && g_rec_dir) {
-            rec_set(!rec_want);
+    int tty = arg != NULL;
+    while (!g_stop) {
+        struct pollfd p[2] = { { key_pfd[0], POLLIN, 0 }, { tty ? 0 : -1, POLLIN, 0 } };
+        if (poll(p, 2, -1) < 0) { if (errno == EINTR) continue; break; }
+        unsigned char c;
+        if ((p[0].revents & POLLIN) && read(key_pfd[0], &c, 1) == 1) handle_key(c);
+        if (p[1].revents & (POLLIN | POLLHUP)) {
+            if (read(0, &c, 1) == 1) handle_key(c); else tty = 0;
         }
     }
     return NULL;
@@ -3947,9 +4028,16 @@ static void usage(void)
         "  --tnr K           temporal noise reduction and sparkle repair where the picture is still:\n"
         "                    weight of the earlier fields, 0..0.9 (0.7; 0 = off)\n"
         "  --snap FILE --snap-frame N   save output frame N as PPM\n"
+        "  --window          show the video in a window of our own (Wayland) instead of writing it to\n"
+        "                    stdout: the lowest lag, and the keys work in the window too (f fullscreen)\n"
+        "  --fullscreen      start the window fullscreen   --win-height N  its height to start with (720)\n"
+        "  --title T         the window's title\n"
+        "  --tee             with --window, write the video to stdout as well (to compare with ffplay)\n"
+        "  --gl              draw the window with the GPU: fullscreen, the compositor can then show each\n"
+        "                    frame at once, mid-refresh (tearing), instead of at the next refresh\n"
         "  --null            don't write video to stdout\n"
         "  --quiet           no stats\n"
-        "output frame size: width x (2*vlines), rgb24, 59.94 fps\n");
+        "output frame size: width x (2*vlines), rgb24, 59.94 fps (displayed at 4:3)\n");
 }
 
 int main(int argc, char **argv)
@@ -3966,7 +4054,8 @@ int main(int argc, char **argv)
         { "rms-target", 1, 0, 37 }, { "scan", 0, 0, 38 }, { "bands", 1, 0, 39 }, { "scan-only", 0, 0, 40 },
         { "dump-dir", 1, 0, 41 }, { "rec-dir", 1, 0, 42 }, { "record", 0, 0, 43 },
         { "rec-codec", 1, 0, 44 }, { "rec-osd", 0, 0, 45 }, { "rec-mode", 1, 0, 46 },
-        { "bb-filter", 1, 0, 48 }, { "no-comb", 0, 0, 49 }, { "comb-core", 1, 0, 50 }, { "deint", 1, 0, 51 }, { "auto-rescan", 0, 0, 52 }, { "replay", 0, 0, 53 }, { "field-threads", 1, 0, 54 }, { "tnr", 1, 0, 55 }, { "chan-bw", 1, 0, 56 }, { "latency", 0, 0, 57 }, { "lat-t0", 1, 0, 58 }, { 0, 0, 0, 0 } };
+        { "bb-filter", 1, 0, 48 }, { "no-comb", 0, 0, 49 }, { "comb-core", 1, 0, 50 }, { "deint", 1, 0, 51 }, { "auto-rescan", 0, 0, 52 }, { "replay", 0, 0, 53 }, { "field-threads", 1, 0, 54 }, { "tnr", 1, 0, 55 }, { "chan-bw", 1, 0, 56 }, { "latency", 0, 0, 57 }, { "lat-t0", 1, 0, 58 },
+        { "window", 0, 0, 59 }, { "fullscreen", 0, 0, 60 }, { "win-height", 1, 0, 61 }, { "title", 1, 0, 62 }, { "tee", 0, 0, 63 }, { "gl", 0, 0, 64 }, { 0, 0, 0, 0 } };
     int do_scan = 0, scan_only = 0;
     int o;
     for (int n = 0; n < SPL; n++) { C4[n] = c4[n & 3]; S4[n] = s4[n & 3]; }
@@ -4026,6 +4115,12 @@ int main(int argc, char **argv)
         case 56: C.chan_bw = atof(optarg) * 1e6; break;
         case 57: lat_want = 1; break;
         case 58: lat_want = 1; lat_t0_opt = atof(optarg); break;
+        case 59: g_win = 1; break;
+        case 60: g_win = g_win_fs = 1; break;
+        case 61: g_win_h = atoi(optarg); break;
+        case 62: g_win_title = optarg; break;
+        case 63: g_tee = 1; break;
+        case 64: g_win = g_win_gl = 1; break;
         case 46:
             if (!strcmp(optarg, "clean") || !strcmp(optarg, "raw")) g_rec_mode = REC_CLEAN;
             else if (!strcmp(optarg, "stats")) g_rec_mode = REC_STATS;
@@ -4071,6 +4166,12 @@ int main(int argc, char **argv)
     g_live = hdev || g_replay;
     g_timing = getenv("FPVRX_TIMING") && atoi(getenv("FPVRX_TIMING")) > 0;
     if (getenv("FPVRX_OSD") && atoi(getenv("FPVRX_OSD")) == 2) g_stats = 2;   /* start with the sync band */
+    if (pipe2(key_pfd, O_CLOEXEC) < 0) { logmsg("pipe: %s\n", strerror(errno)); return 1; }
+    if (g_win && !scan_only) {
+        g_disp = disp_open(g_win_title, C.width, 2 * C.vlines, g_win_h,
+                           (g_win_fs ? DISP_FULLSCREEN : 0) | (g_win_gl ? DISP_GL : 0), on_win_key, NULL, logmsg);
+        if (!g_disp) return 1;
+    }
     pthread_t rd, sy, wr, ct, wk[64], dc[64];
     decoders_alive = C.decoders;
     for (int i = 0; i < C.workers && i < 64; i++) pthread_create(&wk[i], NULL, worker_thr, NULL);
@@ -4133,17 +4234,22 @@ int main(int argc, char **argv)
             pthread_create(&dt, NULL, dump_thr, NULL);
         }
     }
-    if (hdev && isatty(0)) {
+    int key_tty = hdev && isatty(0);
+    if (key_tty || g_disp || hdev) {          /* the flash window's keys need it too */
         pthread_t kt2;
-        if (tcgetattr(0, &tio_saved) == 0) {
+        if (key_tty && tcgetattr(0, &tio_saved) == 0) {
             struct termios t = tio_saved;
             t.c_lflag &= ~(ICANON | ECHO);           /* keys arrive one at a time; Ctrl-C still works */
             t.c_cc[VMIN] = 1; t.c_cc[VTIME] = 0;
             if (tcsetattr(0, TCSANOW, &t) == 0) tio_raw = 1;
         }
-        pthread_create(&kt2, NULL, key_thr, NULL);
+        pthread_create(&kt2, NULL, key_thr, key_tty ? (void *)1 : NULL);
+    }
+    if (hdev && (key_tty || g_disp)) {
         if (!C.quiet)
-            logmsg("keys here: [ ] channel, { } band, c rescan, a auto-rescan (%s), s stats (cycles: + sync, off), l latency test, b filter 15/20 MHz, %sq quit%s\n",
+            logmsg("keys (%s): %s[ ] channel, { } band, c rescan, a auto-rescan (%s), s stats (cycles: + sync, off), l latency test, b filter 15/20 MHz, %sq quit%s\n",
+                    key_tty && g_disp ? "here or in the window" : g_disp ? "in the window" : "here",
+                    g_disp ? "f fullscreen, " : "",
                     g_auto_rescan ? "on" : "off", g_rec_dir ? "r record, " : "",
                     dbuf ? ", d or Enter = save the last 2 s of raw signal" : "");
     }
@@ -4193,6 +4299,8 @@ int main(int argc, char **argv)
                         sy_locked ? "LOCK" : "hunt", sy_pol, sy_L, sy_blank - sy_tip, bu,
                         (long)st_relock, (long)st_rwait);
         }
+        disp_stats_t dsp = { 0 };
+        if (g_disp) disp_stats(g_disp, &dsp);
         pthread_mutex_lock(&slmx);
         if (rec_csvf) {
             char ts[24], lab[96];
@@ -4201,11 +4309,11 @@ int main(int argc, char **argv)
             chan_label(cur_freq, lab, sizeof lab);
             char *sp = strchr(lab, ' ');
             if (sp) *sp = 0;
-            fprintf(rec_csvf, "%s,%.2f,%.3f,%s,%.0f,%d,%.1f,%.1f,%.1f,%.1f,%.2e,%.0f,%d,%d,%d,%.0f,%.2f,%.2f,%.1f,%.0f,%ld,%d\n",
+            fprintf(rec_csvf, "%s,%.2f,%.3f,%s,%.0f,%d,%.1f,%.1f,%.1f,%.1f,%.2e,%.0f,%d,%d,%d,%.0f,%.2f,%.2f,%.1f,%.0f,%.1f,%ld,%d\n",
                     ts, wall, cur_freq / 1e6, strstr(lab, "MHz") ? "" : lab, ct_off / 1e3, sy_locked,
                     g_fps_out, (f - pf) / dt, ct_snr, g_lvl_rms, g_lvl_clip, hdev ? rssi_dbm() : 0.0,
                     cur_amp, cur_lna, cur_vga, cur_bbf / 1e6, sy_chfc / 1e6, sy_chpk / 1e6,
-                    g_burst, g_lag * 1e3, (long)st_ovf, ct_phase);
+                    g_burst, g_lag * 1e3, dsp.delay * 1e3, (long)st_ovf, ct_phase);
         }
         pthread_mutex_unlock(&slmx);
         pb = b; pf = f;
