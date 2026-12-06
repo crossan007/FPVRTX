@@ -20,7 +20,7 @@
 #      REC_MODE both (default: a clean and a stats file) | clean (camera + Betaflight OSD) | stats (with the receiver overlays)
 #
 # keys in this terminal: [ ] channel, { } band, c rescan, a auto-rescan on/off, r record on/off,
-#                        s stats on/off, b baseband filter 15/20 MHz (A/B), d save raw IQ, q quit
+#                        s stats (cycles: + sync, off), b baseband filter 15/20 MHz (A/B), d save raw IQ, q quit
 set -euo pipefail
 
 ARG=${1:-scan}

@@ -198,6 +198,7 @@ static int g_timing = 0;    /* FPVRX_TIMING=1: per-stage latency breakdown on st
 static float fir[HIST];
 #define CHT 31              /* channel filter taps */
 #define CH_MARGIN 3.0e6     /* cutoff above the peak deviation (video sidebands) */
+#define CH_HOLD 300         /* blocks (~2 s) a narrower cutoff must hold before it applies */
 /* The channel filter's cutoff, set by sync_thr from the measured deviation: ch_new applies from
    block ch_seq on, ch_old before it. ch_seq is always a block no worker can have taken yet, so
    which block gets which filter doesn't depend on thread timing. Guarded by mx. */
@@ -209,6 +210,11 @@ static volatile long st_blocks = 0, st_fields = 0, st_fdrop = 0, st_relock = 0, 
 static volatile double st_burst = 0, st_burst_n = 0;
 static volatile double sy_L = 0, sy_tip = 0, sy_blank = 0;
 static volatile int sy_locked = 0, sy_pol = 0;
+static volatile double sy_chfc = 0, sy_chpk = 0;   /* channel filter cutoff (0 = off), smoothed peak deviation; Hz */
+/* h-sync tracker state for the OSD's sync band: sync pulse width (samples), timing noise (ev,
+   samples^2); lines tracked, of them outliers (|err| > 4) and lines with no edge found */
+static volatile double sy_wavg = 0, sy_ev = 0;
+static volatile long st_lines = 0, st_outl = 0, st_miss = 0;
 
 static void wake(void) { pthread_cond_broadcast(&cv); }
 
@@ -767,6 +773,7 @@ static void *sync_thr(void *arg)
     double oe[8] = { 0 }, ev = 0;
     int vrun = 0;
     double ch_pk = -1;          /* smoothed peak deviation, Hz (-1 = not measured yet) */
+    int ch_set = 0, ch_hold = 0;    /* cutoff chosen yet; blocks the narrower cutoff has held */
     const double W = 1.5e-6 * C.fs;
     field_t *cf = acquire_field(0);
     float line[SPL];
@@ -822,15 +829,26 @@ static void *sync_thr(void *arg)
                 if (sp > 0) {
                     double pk = fmax(fabs(tp), fabs(bl + 2.5 * sp)) * C.fs / (2 * M_PI);
                     ch_pk = ch_pk < 0 ? pk : ch_pk + 0.1 * (pk - ch_pk);
+                    sy_chpk = ch_pk;
                     double want = round(fmax(C.chan_bw, ch_pk + CH_MARGIN) / 0.25e6) * 0.25e6;
                     if (want > 8e6) want = 0;
+                    /* Widen (or switch off) at once: too narrow a filter cuts the signal. Narrow
+                       (or switch on) only once the narrower setting has held for CH_HOLD blocks,
+                       so the cutoff doesn't flip with the carrier's drift in fades. The first
+                       setting after lock applies at once. */
                     double was = -1;
                     pthread_mutex_lock(&mx);
-                    if (s->seq >= ch_seq && ((want == 0) != (ch_new == 0) || fabs(want - ch_new) >= 0.5e6)) {
+                    int wider = ch_new > 0 && (want == 0 || want - ch_new >= 0.5e6);
+                    int narrower = want > 0 && (ch_new == 0 || ch_new - want >= 0.5e6);
+                    ch_hold = narrower ? ch_hold + 1 : 0;
+                    if (s->seq >= ch_seq && ((!ch_set && want != ch_new) || wider || ch_hold >= CH_HOLD)) {
                         was = ch_new;
                         ch_old = ch_new; ch_new = want;
                         ch_seq = s->seq + NSLOT;      /* every block before it is already in a slot */
+                        ch_hold = 0;
+                        sy_chfc = want;
                     }
+                    ch_set = 1;
                     pthread_mutex_unlock(&mx);
                     if (was >= 0 && !C.quiet) {
                         if (want > 0) logmsg("channel filter +-%.2f MHz (peak deviation %.1f MHz)\n", want / 1e6, ch_pk / 1e6);
@@ -947,6 +965,7 @@ static void *sync_thr(void *arg)
                        Coast, and move only when several outliers agree on where the edge went;
                        in heavy noise they scatter, and snapping to any one shifts a line. */
                     t = p;
+                    st_outl++;
                     oe[outl++ & 7] = err;
                     if (outl >= 4) {
                         double a[4];
@@ -968,11 +987,13 @@ static void *sync_thr(void *arg)
                 miss = 0;
             } else {
                 t = p;
+                st_miss++;
                 if (++miss > 40) { locked = 0; hunt_from = t; }
             }
+            st_lines++;
             if (g_debug > 1) fprintf(stderr, "T %.4f %d\n", t, in_v);
         }
-        sy_locked = locked; sy_L = L; sy_tip = tip; sy_blank = blank;
+        sy_locked = locked; sy_L = L; sy_tip = tip; sy_blank = blank; sy_wavg = wavg; sy_ev = ev;
     }
 
     emit_field(cf, fline);
@@ -1425,7 +1446,7 @@ static volatile int chan_req = 0;     /* key requests: +-1 channel, +-2 band, 3 
 static volatile int g_auto_rescan = 0, g_scanning = 0, tune_gen = 0;
 static volatile double g_lvl_rms = 0, g_lvl_clip = 0;    /* fast ADC level, smoothed */
 static volatile double g_burst = 0;                      /* colour burst amplitude, IRE */
-static volatile int g_stats = 1;                         /* nerd stats on screen ('s' toggles) */
+static volatile int g_stats = 1;                         /* stats on screen: 0 off, 1 receiver, 2 + sync ('s' cycles) */
 #define RSSI_K 16.0   /* dBFS - gain + K ~ dBm: rough, from the HackRF's noise floor (~-90 dBm / 20 MHz) */
 
 static double rssi_dbm(void)
@@ -1504,7 +1525,7 @@ static void rec_side_open(void)
     if (rec_csvf) {
         setvbuf(rec_csvf, NULL, _IOLBF, 0);
         fputs("time,unix_time,freq_mhz,channel,offset_khz,locked,fps_out,fields_per_s,snr_db,rms,clip,"
-              "dbm,amp,lna,vga,bb_filter_mhz,burst_ire,lag_ms,ovf,gain_scan\n", rec_csvf);
+              "dbm,amp,lna,vga,bb_filter_mhz,chan_filter_mhz,peak_dev_mhz,burst_ire,lag_ms,ovf,gain_scan\n", rec_csvf);
     }
     pthread_mutex_unlock(&slmx);
 }
@@ -1789,7 +1810,49 @@ static void draw_rec_ind(uint8_t *img, int W, int H)
     draw_text(img, W, H, cx + 10, 11 + (FS.h - FT.h) / 2, rl, &FT, 240, 90, 90);
 }
 
-/* top-left: channel + signal bars + level.  Bottom: one full-width row of receiver stats. */
+/* one column of the bottom stats table: name over value, as wide as the wider of the two */
+typedef struct { char name[12], val[20]; int w, warn; } stat_col_t;
+static void __attribute__((format(printf, 5, 6)))
+stat_col(stat_col_t *c, int *n, const char *name, int warn, const char *fmt, ...)
+{
+    stat_col_t *e = &c[(*n)++];
+    snprintf(e->name, sizeof e->name, "%s", name);
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(e->val, sizeof e->val, fmt, ap);
+    va_end(ap);
+    int wn = text_w(e->name, &FR), wv = text_w(e->val, &FR);
+    e->w = wn > wv ? wn : wv;
+    e->warn = warn;
+}
+
+/* draw one band of stat columns (name over value) across the frame at row ry, spread evenly;
+   columns are dropped from the end if they can't fit */
+static void stat_band(uint8_t *img, int W, int H, const stat_col_t *c, int nc, int ry)
+{
+    const int margin = 8, mingap = FR.w;
+    int tw;
+    for (;;) {
+        tw = 0;
+        for (int i = 0; i < nc; i++) tw += c[i].w;
+        if (nc <= 1 || tw + (nc - 1) * mingap <= W - 2 * margin) break;
+        nc--;
+    }
+    fill_rect(img, W, H, 0, ry, W, 2 * FR.h + 8, 0, 0, 0, 150);
+    double gap = nc > 1 ? (double)(W - 2 * margin - tw) / (nc - 1) : 0;
+    double x = margin;
+    for (int i = 0; i < nc; i++) {
+        int xi = (int)lround(x);
+        draw_text(img, W, H, xi + (c[i].w - text_w(c[i].name, &FR)) / 2, ry + 3, c[i].name, &FR, 150, 175, 150);
+        int vx = xi + (c[i].w - text_w(c[i].val, &FR)) / 2;
+        if (c[i].warn) draw_text(img, W, H, vx, ry + 5 + FR.h, c[i].val, &FR, 255, 220, 40);
+        else draw_text(img, W, H, vx, ry + 5 + FR.h, c[i].val, &FR, 60, 255, 60);
+        x += c[i].w + gap;
+    }
+}
+
+/* top-left: channel + signal bars + level.  Bottom: a two-line table of receiver stats, and
+   with g_stats 2 a second one above it with the sync tracker's state. */
 /* wall: the PC's clock when the frame's last line arrived over USB */
 static void draw_rx_osd(uint8_t *img, int W, int H, double fps, double lat, double wall)
 {
@@ -1812,38 +1875,57 @@ static void draw_rx_osd(uint8_t *img, int W, int H, double fps, double lat, doub
     draw_text(img, W, H, bx + bw + 10, 11 + (FS.h - FT.h) / 2, lvl, &FT, 200, 205, 215);
 
     if (!g_stats) return;
-    enum { NG = 8 };
-    char g[NG][40];
-    if (lat > 0) snprintf(g[2], 40, "lag %.0fms", lat * 1e3); else snprintf(g[2], 40, "lag --");
-    snprintf(g[0], 40, "SNR %.1fdB", ct_snr);
-    snprintf(g[1], 40, "%.1ffps", fps);
-    char bb[12] = "";
-    if (cur_bbf > 0 && (C.bbf > 0 || bbf_gen)) snprintf(bb, sizeof bb, " BB%.0f", cur_bbf / 1e6);
-    if (ct_phase) snprintf(g[3], 40, "GAIN SCAN LNA%d VGA%d%s", cur_lna, cur_vga, bb);
-    else snprintf(g[3], 40, "AMP %s LNA%d VGA%d%s", cur_amp ? "ON" : "OFF", cur_lna, cur_vga, bb);
-    snprintf(g[4], 40, "rms %.0f clip %.2f%%", g_lvl_rms, g_lvl_clip * 100);
-    snprintf(g[5], 40, "off %+.0fkHz", ct_off / 1e3);
-    /* ovf should stay 0: show it only when it isn't, ahead of burst */
-    int ng = NG, tw;
-    if (st_ovf > 0) { snprintf(g[6], 40, "ovf %ld", (long)st_ovf); snprintf(g[7], 40, "burst %.0f", g_burst); }
-    else { snprintf(g[6], 40, "burst %.0f", g_burst); ng = NG - 1; }
-    /* spread the groups evenly across the row; drop from the end if they can't fit */
-    const int margin = 8, mingap = FR.w;
-    for (;;) {
-        tw = 0;
-        for (int i = 0; i < ng; i++) tw += text_w(g[i], &FR);
-        if (ng <= 1 || tw + (ng - 1) * mingap <= W - 2 * margin) break;
-        ng--;
+    /* Bottom: a two-line table, one column per measurement, the name (dim) over the value. Values
+       that only matter when set (BB after 'b', OVF when not 0) are left out otherwise. */
+    enum { NC = 16 };
+    stat_col_t c[NC];
+    int nc = 0;
+    stat_col(c, &nc, "SNR", 0, "%.1fdB", ct_snr);
+    stat_col(c, &nc, "FPS", 0, "%.1f", fps);
+    if (lat > 0) stat_col(c, &nc, "LAG", 0, "%.0fms", lat * 1e3); else stat_col(c, &nc, "LAG", 0, "--");
+    if (ct_phase) stat_col(c, &nc, "GAIN", 1, "SCAN");     /* gain scan: yellow, as it steps LNA/VGA */
+    else stat_col(c, &nc, "AMP", 0, "%s", cur_amp ? "ON" : "OFF");
+    stat_col(c, &nc, "LNA", ct_phase != 0, "%d", cur_lna);
+    stat_col(c, &nc, "VGA", ct_phase != 0, "%d", cur_vga);
+    if (cur_bbf > 0 && (C.bbf > 0 || bbf_gen)) stat_col(c, &nc, "BB", 0, "%.0fMHz", cur_bbf / 1e6);
+    if (C.chan_bw > 0) {    /* channel filter cutoff (+-, off when the deviation is too wide) and the deviation */
+        double fc = sy_chfc;
+        if (fc > 0) stat_col(c, &nc, "CH FILT", 0, "%gMHz", fc / 1e6); else stat_col(c, &nc, "CH FILT", 0, "off");
+        stat_col(c, &nc, "DEV", 0, "%.1fMHz", sy_chpk / 1e6);
     }
-    int rh = FR.h + 6, ry = H - rh;
-    fill_rect(img, W, H, 0, ry, W, rh, 0, 0, 0, 150);
-    double gap = ng > 1 ? (double)(W - 2 * margin - tw) / (ng - 1) : 0;
-    double x = margin;
-    for (int i = 0; i < ng; i++) {
-        if (i == 3 && ct_phase) draw_text(img, W, H, (int)lround(x), ry + 3, g[i], &FR, 255, 220, 40);
-        else draw_text(img, W, H, (int)lround(x), ry + 3, g[i], &FR, 60, 255, 60);
-        x += text_w(g[i], &FR) + gap;
+    stat_col(c, &nc, "RMS", 0, "%.0f", g_lvl_rms);
+    stat_col(c, &nc, "CLIP", 0, "%.2f%%", g_lvl_clip * 100);
+    stat_col(c, &nc, "OFFSET", 0, "%+.0fkHz", ct_off / 1e3);
+    if (st_ovf > 0) stat_col(c, &nc, "OVF", 0, "%ld", (long)st_ovf);     /* should stay 0 */
+    stat_col(c, &nc, "BURST", 0, "%.0f", g_burst);
+    int rh = 2 * FR.h + 8;
+    stat_band(img, W, H, c, nc, H - rh);
+    if (g_stats < 2) return;
+
+    /* sync band ('s' a second time), above: the h-sync tracker. NO EDGE and OUTLIER are shares of
+       the lines over the last second: no sync edge found where one was expected, and an edge too far
+       (> 4 samples) from the prediction to steer by. JITTER is the timing noise the loop averages
+       against; LINE the line length against nominal; TIP and BLANK the levels as frequencies. */
+    static double r_t = 0, r_miss = -1, r_outl = -1;
+    static long r_l = 0, r_m = 0, r_o = 0;
+    double now = mono_now();
+    if (now - r_t >= 1.0) {
+        long l = st_lines, m = st_miss, o = st_outl;
+        if (r_t > 0 && l > r_l) { r_miss = 100.0 * (m - r_m) / (l - r_l); r_outl = 100.0 * (o - r_o) / (l - r_l); }
+        r_t = now; r_l = l; r_m = m; r_o = o;
     }
+    nc = 0;
+    double hz = C.fs / (2 * M_PI);
+    stat_col(c, &nc, "SYNC", !sy_locked, "%s", sy_locked ? "LOCK" : "HUNT");
+    stat_col(c, &nc, "RELOCK", 0, "%ld", (long)st_relock);
+    if (r_miss >= 0) stat_col(c, &nc, "NO EDGE", r_miss >= 1, "%.1f%%", r_miss); else stat_col(c, &nc, "NO EDGE", 0, "--");
+    if (r_outl >= 0) stat_col(c, &nc, "OUTLIER", r_outl >= 1, "%.1f%%", r_outl); else stat_col(c, &nc, "OUTLIER", 0, "--");
+    stat_col(c, &nc, "JITTER", 0, "%.0fns", sqrt(sy_ev) / C.fs * 1e9);
+    stat_col(c, &nc, "PULSE", 0, "%.2fus", sy_wavg / C.fs * 1e6);
+    stat_col(c, &nc, "LINE", 0, "%+.0fppm", (sy_L / Lin - 1) * 1e6);
+    stat_col(c, &nc, "TIP", 0, "%+.2fMHz", sy_tip * hz / 1e6);
+    stat_col(c, &nc, "BLANK", 0, "%+.2fMHz", sy_blank * hz / 1e6);
+    stat_band(img, W, H, c, nc, H - 2 * rh);
 }
 
 /* Motion-adaptive deinterlacing. Each NTSC field carries every other line; the missing lines of a
@@ -2677,7 +2759,7 @@ static void *key_thr(void *arg)
     char c;
     while (!g_stop && read(0, &c, 1) == 1) {
         if (c == 'd' || c == 'D' || c == '\n' || c == '\r') { if (dbuf) dump_req = 1; }
-        else if (c == 's' || c == 'S') g_stats = !g_stats;
+        else if (c == 's' || c == 'S') g_stats = (g_stats + 1) % 3;
         else if ((c == 'b' || c == 'B') && hdev) {
             /* A/B the baseband filter; ctl_thr keeps the average SNR of each setting */
             apply_bbf(cur_bbf > 17.5e6 ? 15e6 : 20e6);
@@ -3531,6 +3613,7 @@ int main(int argc, char **argv)
     if (g_replay && !(ring = malloc(RING))) return 1;
     g_live = hdev || g_replay;
     g_timing = getenv("FPVRX_TIMING") && atoi(getenv("FPVRX_TIMING")) > 0;
+    if (getenv("FPVRX_OSD") && atoi(getenv("FPVRX_OSD")) == 2) g_stats = 2;   /* start with the sync band */
     pthread_t rd, sy, wr, ct, wk[64], dc[64];
     decoders_alive = C.decoders;
     for (int i = 0; i < C.workers && i < 64; i++) pthread_create(&wk[i], NULL, worker_thr, NULL);
@@ -3603,7 +3686,7 @@ int main(int argc, char **argv)
         }
         pthread_create(&kt2, NULL, key_thr, NULL);
         if (!C.quiet)
-            logmsg("keys here: [ ] channel, { } band, c rescan, a auto-rescan (%s), s stats, b filter 15/20 MHz, %sq quit%s\n",
+            logmsg("keys here: [ ] channel, { } band, c rescan, a auto-rescan (%s), s stats (cycles: + sync, off), b filter 15/20 MHz, %sq quit%s\n",
                     g_auto_rescan ? "on" : "off", g_rec_dir ? "r record, " : "",
                     dbuf ? ", d or Enter = save the last 2 s of raw signal" : "");
     }
@@ -3657,10 +3740,11 @@ int main(int argc, char **argv)
             chan_label(cur_freq, lab, sizeof lab);
             char *sp = strchr(lab, ' ');
             if (sp) *sp = 0;
-            fprintf(rec_csvf, "%s,%.2f,%.3f,%s,%.0f,%d,%.1f,%.1f,%.1f,%.1f,%.2e,%.0f,%d,%d,%d,%.0f,%.1f,%.0f,%ld,%d\n",
+            fprintf(rec_csvf, "%s,%.2f,%.3f,%s,%.0f,%d,%.1f,%.1f,%.1f,%.1f,%.2e,%.0f,%d,%d,%d,%.0f,%.2f,%.2f,%.1f,%.0f,%ld,%d\n",
                     ts, wall, cur_freq / 1e6, strstr(lab, "MHz") ? "" : lab, ct_off / 1e3, sy_locked,
                     g_fps_out, (f - pf) / dt, ct_snr, g_lvl_rms, g_lvl_clip, hdev ? rssi_dbm() : 0.0,
-                    cur_amp, cur_lna, cur_vga, cur_bbf / 1e6, g_burst, g_lag * 1e3, (long)st_ovf, ct_phase);
+                    cur_amp, cur_lna, cur_vga, cur_bbf / 1e6, sy_chfc / 1e6, sy_chpk / 1e6,
+                    g_burst, g_lag * 1e3, (long)st_ovf, ct_phase);
         }
         pthread_mutex_unlock(&slmx);
         pb = b; pf = f;

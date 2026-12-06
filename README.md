@@ -44,7 +44,7 @@ REC_MODE=clean ./fpv.sh          # record only the clean file (default: clean + 
 | `c` | rescan all channels now and lock onto the best video (stays put if none is found) |
 | `a` | auto-rescan on / off: rescan whenever no video has arrived for 5 s (off by default; `RESCAN=1` starts with it on) |
 | `r` | start / stop recording |
-| `s` | show / hide the stats row |
+| `s` | cycle the stats at the bottom: receiver table → receiver + sync tracker (lock, relocks, lines with no edge / outliers, timing jitter, pulse width, line length, tip/blank levels) → off |
 | `b` | switch the HackRF baseband filter between 15 and 20 MHz (for A/B tests: the log prints the average SNR of each setting at every switch) |
 | `d` or Enter | save the last 2 s of raw radio signal (for debugging) |
 | `q` | quit (Ctrl-C works too; press it twice to force) |
@@ -89,7 +89,7 @@ Recordings are MP4 files in `recordings/`, named like `fpv-20261205-214321-R8-59
 
 - **Modes:**
   - `clean`: the camera picture, including the drone's Betaflight OSD.
-  - `stats`: the same picture with the channel panel, clock and stats row burned in (`-stats.mp4`).
+  - `stats`: the same picture with the channel panel, clock and stats table burned in (`-stats.mp4`).
   - `both` (the default): both files, sharing start and stop.
 - **Encoders:** the first one that works, in this order:
   1. NVIDIA NVENC H.265;
