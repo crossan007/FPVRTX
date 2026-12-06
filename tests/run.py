@@ -15,6 +15,7 @@ Each check prints PASS / FAIL / WARN / SKIP with what it measured against its li
 Exit status is 1 if anything failed.
 """
 import argparse
+import hashlib
 import math
 import os
 import re
@@ -192,6 +193,30 @@ def check_latency(name, iq, delays, tol):
                     f"(want {', '.join(f'+{w}' for w in want)} +-{tol})")
 
 
+def video_hash(iq, *args, env=None):
+    """md5 of the video on stdout and its size, streamed (a second of video is 64 MB)"""
+    e = dict(os.environ)
+    e.pop("FPVRX_OSD", None)
+    e.update(env or {})
+    h, n = hashlib.md5(), 0
+    with open(iq, "rb") as f:
+        p = subprocess.Popen([BIN, "--quiet", *args], stdin=f, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=e)
+        while chunk := p.stdout.read(1 << 20):
+            h.update(chunk)
+            n += len(chunk)
+        p.wait()
+    return h.hexdigest(), n
+
+
+def check_slices(name, iq, *args):
+    """every block's slice through decoder and writer one by one (FPVRX_SLICE_STEP) against whole
+       fields (--no-slices): the same bytes"""
+    a, na = video_hash(iq, *args, env={"FPVRX_SLICE_STEP": "1"})
+    b, nb = video_hash(iq, "--no-slices", *args)
+    check(name, a == b and na > 0, f"{na // (740 * 480 * 3)} frames, " +
+          ("identical" if a == b else f"differ ({na} vs {nb} bytes)"))
+
+
 def check_speed(name, iq, secs, min_x):
     t0 = time.monotonic()
     p = run(iq, "--null")
@@ -321,6 +346,12 @@ def main():
         else:
             check_jitter("line jitter through fades", fad, 0.15, 0.10)
             check_fields("fields through fades", fad, 80)
+
+    if group("slices"):
+        check_slices("slices = whole fields (noisy bars)", synth("bars-n6", 0.6, 6, 6, amp=3))
+        check_slices("slices = whole fields, bob", synth("bars-n6", 0.6, 6, 6, amp=3), "--deint", "bob")
+        if good:
+            check_slices("slices = whole fields (drone)", good)
 
     if group("latency test"):
         check_latency("copies found and timed (20 dB)", synth_latency(2.5, 20, [70, 35]), [35, 70], 1.5)

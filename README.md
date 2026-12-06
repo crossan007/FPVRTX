@@ -83,7 +83,7 @@ REC_MODE=clean ./fpv.sh          # record only the clean file (default: clean + 
   |---|---|
   | SNR | video signal-to-noise ratio, measured on the sync pulses |
   | FPS | output frame rate (59.94 when locked) |
-  | LAG | time from the samples arriving over USB to the frame being handed to the display (about 10 ms) |
+  | LAG | time from a field's last line arriving over USB to the frame being handed to the display (about 9 ms). The rows above it went out earlier, in slices. |
   | DISP | with fpvrx's window: from that hand-over to the frame being on screen, as the compositor reports it (15–28 ms windowed, ~2 ms fullscreen). The camera, VTX and monitor add their own delay. |
   | AMP, LNA, VGA | current gain settings. For a few seconds after locking AMP reads **GAIN SCAN** (yellow) while the receiver compares LNA settings; the other stats stay live meanwhile. If the signal fades during the comparison, it keeps the old gains and retries later. |
   | BB | the HackRF baseband filter in MHz (shown once `BBF`/`--bb-filter` is set or `b` pressed) |
@@ -114,7 +114,7 @@ There are also copies of copies (the video window inside itself, the goggles ins
 
 - **No clock sync is needed**, and it doesn't matter when the flash window really updated: every copy is timed against the direct view in the same camera picture. Each block row is timed by when its own line arrived, so the camera's top-to-bottom scan doesn't bias the result.
 - **The goggles draw each line as it arrives; fpvrx shows whole frames.** So the difference depends on where the flash sits in the camera's view: near the top it's up to one field (~16 ms) larger than near the bottom. Mid-height gives a fair figure.
-- **To measure fullscreen, put the flash window on another monitor.** KWin shows frames mid-refresh only while nothing else on that monitor is changing, and the flash window changes 30 times a second. Start with `FULLSCREEN=1`, drag the flash window to a second monitor, click the video to focus it, and aim the camera at both. The delays are counted from when the flash lights up, so the second monitor's own lag doesn't count. Measured here: about 67 ms fullscreen with tearing, 82–91 ms fullscreen locked to the refresh (flash on the same monitor), 94–96 ms windowed. At 100 Hz instead of 60 the fullscreen figure didn't measurably change (65–69 ms): with tearing there's no refresh to wait for. The analog goggles, in view at the same time, measured about 24 ms.
+- **To measure fullscreen, put the flash window on another monitor.** KWin shows frames mid-refresh only while nothing else on that monitor is changing, and the flash window changes 30 times a second. Start with `FULLSCREEN=1`, drag the flash window to a second monitor, click the video to focus it, and aim the camera at both. The delays are counted from when the flash lights up, so the second monitor's own lag doesn't count. Measured here: about 61 ms fullscreen with tearing (71 with `--no-slices`; 67 in an earlier run before slices), 82–91 ms fullscreen locked to the refresh (flash on the same monitor), 94–96 ms windowed. At 100 Hz instead of 60 the fullscreen figure didn't measurably change (65–69 ms): with tearing there's no refresh to wait for. The analog goggles, in view at the same time, measured about 24 ms.
 - **To compare two displays,** run `PLAYER=both ./fpv.sh`: fpvrx's window and an ffplay window show the same frames side by side, and each gets its own copy.
 - **One reading covers 4 s.** The monitor (60 Hz) and the camera (59.94 Hz) drift past each other every ~17 s, so readings vary by a few ms; average several log lines.
 
@@ -153,12 +153,12 @@ Recordings are MP4 files in `recordings/`, named like `fpv-20261205-214321-R8-59
 ## How it works
 
 ```
-HackRF ─USB─> ring buffer ─> reader ─> 4 demod workers ─> sync ─> 2 colour decoders ─> writer ─> window (or stdout ─> ffplay)
-                (level meter, arrival times)                                              └─> recorders ─> ffmpeg
+HackRF ─USB─> ring buffer ─> reader ─> 4 demod workers ─> sync ─> colour decoder ─> writer ─> window (or stdout ─> ffplay)
+                (level meter, arrival times)                                         └─> recorders ─> ffmpeg
           controller (1 Hz): frequency centring, gain scan    AGC (10 Hz): gain from the ADC level
 ```
 
-The receiver itself adds about 12 ms of delay (the `lag` stat): samples are processed a USB transfer (6.55 ms) at a time, and each field's colour decoding, noise reduction and deinterlacing are split across 4 extra threads (`--field-threads`). `FPVRX_TIMING=1` shows where it goes.
+The receiver itself adds about 10 ms of delay to a field's last line (the `lag` stat): samples are processed a USB transfer (6.55 ms) at a time, and each field's colour decoding, noise reduction and deinterlacing are split across 4 extra threads (`--field-threads`). A field doesn't wait to be complete: sync, decoder and writer take it a USB transfer's worth of lines at a time, and the window shows each slice at once, so the top of the picture is on screen while its bottom is still on the air. On average a picture row is ready about 9 ms after its line arrives, against 18 ms when whole frames wait for their last line (`--no-slices`; the pictures are the same). `FPVRX_TIMING=1` shows where it goes.
 
 1. **Demod** (per 131,072-sample block, one USB transfer from the HackRF, in parallel):
    - DC removal;
@@ -176,7 +176,7 @@ The receiver itself adds about 12 ms of delay (the `lag` stat): samples are proc
    - adaptive line comb to separate colour from brightness (sharper detail, less false colour on edges than a horizontal filter); where neighbouring lines differ it falls back to the horizontal filter. The extra detail it recovers is kept only above the picture's own noise level (`--no-comb`, `--comb-core K`);
    - chroma low-pass, luma by chroma subtraction;
    - colour killer, vertical chroma averaging.
-4. **Writer:** temporal noise reduction: where the picture is still, each field is blended with the earlier ones, and sparkles (bright or coloured dots from a weak signal) are replaced, from the earlier fields where still and from the lines above and below where moving. It uses only past fields, so it adds no delay (`--tnr 0` turns it off). Then motion-adaptive deinterlacing at 59.94 fps: still areas (like the Betaflight OSD) get the missing lines from the previous field at full detail; moving areas are interpolated along edges. The motion threshold follows the picture noise; only past fields are used, so it adds no delay (`--deint bob|weave` for the old behaviours). Then it draws the on-screen display, and sends RGB frames to its window (`display.c`: shared-memory buffers, scaled to 4:3 by the compositor, each frame committed as soon as it's ready), or to stdout, and to the recorders. `--gl` draws the window with the GPU instead; on this KWin it measured no faster.
+4. **Writer** (in slices, as the decoder's rows come in): temporal noise reduction: where the picture is still, each field is blended with the earlier ones, and sparkles (bright or coloured dots from a weak signal) are replaced, from the earlier fields where still and from the lines above and below where moving. It uses only past fields, so it adds no delay (`--tnr 0` turns it off). Then motion-adaptive deinterlacing at 59.94 fps: still areas (like the Betaflight OSD) get the missing lines from the previous field at full detail; moving areas are interpolated along edges. The motion threshold follows the picture noise; only past fields are used, so it adds no delay (`--deint bob|weave` for the old behaviours). Then it draws the on-screen display, and sends the rows it has finished to its window (`display.c`: shared-memory buffers, scaled to 4:3 by the compositor, each slice committed as soon as it's ready), and whole frames to stdout and to the recorders. `--gl` draws the window with the GPU instead; on this KWin it measured no faster.
 5. **Startup scan:**
    - surveys the 5.3–5.95 GHz channel plan in 16 MHz windows (channel power per 1 MHz);
    - checks the strongest candidates for NTSC sync;

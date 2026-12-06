@@ -13,8 +13,10 @@
  * Pipeline (each stage on its own thread(s)):
  *   reader  -> N demod workers (FM discriminator + video low-pass, block-parallel)
  *           -> sync (h/v sync, AGC, line-locked resampling to 4*fsc = 910 samples/line)
- *           -> M decoders (NTSC colour decode, field-parallel)
- *           -> writer (field -> frame composition, stdout)
+ *           -> decoder (NTSC colour decode)
+ *           -> writer (noise reduction, deinterlacing, OSD; window or stdout)
+ * A field flows through sync, decoder and writer in slices, as each USB block's lines come in,
+ * and the window shows each slice at once (see "slices" at writer_thr).
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -205,6 +207,8 @@ typedef struct {
     float v[FLINES][SPL];
     uint8_t *rgb;
     int parity, nlines, state;
+    int avail;     /* lines in v so far (sync stage, at the end of each block; then nlines) */
+    int ndec;      /* rows of rgb decoded so far (decoder) */
     long seq;
     double tarr;   /* when the field's last line arrived over USB (0 = unknown) */
     double ts;     /* that line's position in the input, in seconds of samples from the start */
@@ -842,6 +846,8 @@ static field_t *acquire_field(int parity)
     }
     f->state = S_BUSY;
     f->seq = fseq++;
+    f->avail = 0;
+    f->ndec = 0;
     pthread_mutex_unlock(&mx);
     f->parity = parity;
     f->nlines = 0;
@@ -868,8 +874,34 @@ static void emit_field(field_t *f, int nlines)
         f->t_emit = mono_now();
     }
     f->nlines = nlines;
+    f->avail = nlines < FLINES ? nlines : FLINES;
     f->state = S_FILLED;
     wake();
+    pthread_mutex_unlock(&mx);
+}
+
+/* slices: hand the decoder the lines of the field in progress so far (once per block) */
+static int g_slices = 1;
+static int g_slice_step = 0;          /* FPVRX_SLICE_STEP (tests): wait until each slice is through */
+static long wr_seq = -1;              /* the writer's progress: field, rows handled (mx) */
+static int wr_rows = 0;
+static void publish_lines(field_t *f, int nlines)
+{
+    if (!f || !g_slices) return;
+    int n = nlines < FLINES ? nlines : FLINES;
+    pthread_mutex_lock(&mx);
+    if (n > f->avail) {
+        int was = f->avail - 1 - C.vstart, now = n - 1 - C.vstart;   /* rows decodable before / now */
+        f->avail = n;
+        f->tarr = sy_line_tarr;       /* the newest line's, for the OSD clock */
+        f->ts = sy_line_ts;
+        wake();
+        if (now > C.vlines) now = C.vlines;
+        /* files decode faster than real time, so without this a field is usually complete before
+           the writer looks at it, and the slicing would go untested */
+        if (g_slice_step && now > 0 && now > was)
+            while (!quit && !(wr_seq == f->seq && wr_rows >= now)) pthread_cond_wait(&cv, &mx);
+    }
     pthread_mutex_unlock(&mx);
 }
 
@@ -1105,6 +1137,7 @@ static void *sync_thr(void *arg)
             if (g_debug > 1) fprintf(stderr, "T %.4f %d\n", t, in_v);
         }
         sy_locked = locked; sy_L = L; sy_tip = tip; sy_blank = blank; sy_wavg = wavg; sy_ev = ev;
+        publish_lines(cf, fline);
     }
 
     emit_field(cf, fline);
@@ -1152,6 +1185,60 @@ static float hist_median(const float *a, int n, float w)
     int half = n / 2, c = 0;
     for (int b = 0; b < NB; b++) if ((c += h[b]) > half) return (b + 0.5f) * w;
     return NB * w;
+}
+
+/* Noise levels for slices. A band of NWB rows takes its noise level from the rows just above
+   it (NWIN_*; the previous field's bottom rows, near the top), as a running histogram median: it follows
+   a fade within the field, and depends only on rows already done, so the slicing can't change
+   it. Each row's samples sit in its own slot (row k at a + k * DSL, n[k] of them); a field's slots
+   are kept until the next one is done, for the rows above the first band. */
+#define DSL   ((SPL + 7) / 8)   /* noise samples per line (every 8th pixel) */
+#define NWB  16
+#define NWIN_CORE 178     /* rows: as many as the per-field estimate once used */
+#define NWIN_TNR  32      /* rows: smaller follows fades better (measured: 32 vs 64, 128, 240) */
+#define NHB  2048
+typedef struct {
+    int h[NHB], n;
+    float k;                            /* 1 / bin width */
+    int lo, hi;                         /* rows in it: negative ones are the previous field's */
+    int win;                            /* rows it spans */
+    const float *a, *ap;                /* this field's samples, the previous field's */
+    const int *na, *nap;
+    int NL;
+} nwin_t;
+
+static void nw_rows(nwin_t *w, int r0, int r1, int sgn)
+{
+    for (int r = r0; r < r1; r++) {
+        const float *a = r < 0 ? w->ap + (size_t)(r + w->NL) * DSL : w->a + (size_t)r * DSL;
+        int n = r < 0 ? (w->nap ? w->nap[r + w->NL] : 0) : w->na[r];
+        if (r < 0 && !w->nap) continue;
+        for (int i = 0; i < n; i++) { int b = (int)(a[i] * w->k); w->h[b < NHB ? b : NHB - 1] += sgn; }
+        w->n += sgn * n;
+    }
+}
+
+static void nw_start(nwin_t *w, int win, float binw, const float *a, const int *na, const float *ap, const int *nap, int NL)
+{
+    memset(w->h, 0, sizeof w->h);
+    w->n = 0; w->k = 1.f / binw;
+    w->a = a; w->na = na; w->ap = ap; w->nap = nap; w->NL = NL;
+    w->win = win;
+    w->lo = w->hi = -win;
+}
+
+/* the median over rows [r - win, r) (rows < r must be done); -1 with too few samples */
+static float nw_median(nwin_t *w, int r)
+{
+    nw_rows(w, w->hi, r, +1);
+    w->hi = r;
+    int lo = r - w->win > w->lo ? r - w->win : w->lo;
+    nw_rows(w, w->lo, lo, -1);
+    w->lo = lo;
+    if (w->n <= 200) return -1;
+    int half = w->n / 2, c = 0;
+    for (int b = 0; b < NHB; b++) if ((c += w->h[b]) > half) return (b + 0.5f) / w->k;
+    return NHB / w->k;
 }
 
 /* ---------- per-field thread pool ----------
@@ -1219,12 +1306,15 @@ static void par_for(int n, void (*fn)(void *, int), void *ctx)
 }
 
 #define NBAND 8                 /* bands of lines per field / frame for par_for */
-#define DSL   ((SPL + 7) / 8)   /* noise samples per line (every 8th pixel) */
 
 typedef struct {
     field_t *f;
     int a0, a1, W, n0, n1;
-    float gain, blk, T;
+    int k_lo, k_hi;     /* rows to decode in this slice */
+    int l_lo, l_hi;     /* lines whose comb brightness (Lb) to compute */
+    int nl;             /* lines of the field present: so far, or all once it's complete */
+    float gain, blk;
+    const float *Tb;    /* coring threshold per band of NWB rows */
     float *yb, *yd, *fu, *fv, *Lb, *ds, *bA;
     uint8_t *lok, *lcol;
     int *nds;
@@ -1237,9 +1327,7 @@ static void dec_p0(void *vc, int bi)
 {
     dctx_t *c = vc;
     field_t *f = c->f;
-    int l0 = C.vstart - 1 < 0 ? 0 : C.vstart - 1, l1 = C.vstart + C.vlines + 1;
-    if (l1 > f->nlines) l1 = f->nlines;
-    if (l1 > FLINES) l1 = FLINES;
+    const int l0 = c->l_lo, l1 = c->l_hi;
     if (l1 <= l0) return;
     int b0, b1;
     band(bi, l1 - l0, &b0, &b1);
@@ -1259,12 +1347,12 @@ static void dec_p1(void *vc, int bi)
     const int a0 = c->a0, a1 = c->a1, W = c->W, n0 = c->n0, n1 = c->n1;
     float mre[SPL], mim[SPL], nre[SPL], nim[SPL];
     int k0, k1;
-    band(bi, C.vlines, &k0, &k1);
-    for (int k = k0; k < k1; k++) {
+    band(bi, c->k_hi - c->k_lo, &k0, &k1);
+    for (int k = c->k_lo + k0; k < c->k_lo + k1; k++) {
         int ln = C.vstart + k;
         float *Yb = c->yb + (size_t)k * W - a0, *Yd = c->yd + (size_t)k * W - a0;
         float *U = c->fu + (size_t)k * W - a0, *V = c->fv + (size_t)k * W - a0;
-        c->lok[k] = ln < f->nlines && ln < FLINES;
+        c->lok[k] = ln < c->nl && ln < FLINES;
         c->lcol[k] = 0; c->nds[k] = 0; c->bA[k] = -1;
         if (!c->lok[k]) continue;
         const float *v = f->v[ln];
@@ -1280,7 +1368,7 @@ static void dec_p1(void *vc, int bi)
             float th = atan2f(bim, bre) - (float)M_PI_2 + (float)(C.tint * M_PI / 180.0);
             float cr = cosf(th), ci = -sinf(th);
             float kk = (float)C.sat * 20.f / A;
-            int hu = C.comb && ln - 1 >= 0, hd = C.comb && ln + 1 < f->nlines && ln + 1 < FLINES;
+            int hu = C.comb && ln - 1 >= 0, hd = C.comb && ln + 1 < c->nl && ln + 1 < FLINES;
             const int comb = hu || hd;
             if (comb) {
                 /* a missing neighbour (field edge) mirrors the other one: same result as one-sided */
@@ -1343,10 +1431,11 @@ static void dec_p2(void *vc, int bi)
 {
     dctx_t *c = vc;
     const int W = c->W;
-    const float T = c->T, gain = c->gain, blk = c->blk;
+    const float gain = c->gain, blk = c->blk;
     int k0, k1;
-    band(bi, C.vlines, &k0, &k1);
-    for (int k = k0; k < k1; k++) {
+    band(bi, c->k_hi - c->k_lo, &k0, &k1);
+    for (int k = c->k_lo + k0; k < c->k_lo + k1; k++) {
+        const float T = c->Tb[k / NWB];
         uint8_t *row = c->f->rgb + (size_t)k * W * 3;
         if (!c->lok[k]) { memset(row, 0, (size_t)W * 3); continue; }
         const float *Yb = c->yb + (size_t)k * W, *Yd = c->yd + (size_t)k * W;
@@ -1365,65 +1454,102 @@ static void dec_p2(void *vc, int bi)
     }
 }
 
-static void decode_field(field_t *f)
-{
-    const int W = C.width;
-    /* per decoder thread; the pool threads write into the caller's buffers */
-    static __thread float *yb, *yd, *fu, *fv, *Lb, *ds, *bA;
-    static __thread uint8_t *lok, *lcol;
-    static __thread int *nds;
-    if (!yb) {
-        size_t n = (size_t)C.vlines * W;
-        Lb = malloc(sizeof(float) * FLINES * SPL);
-        yb = malloc(n * sizeof(float)); yd = malloc(n * sizeof(float));
-        fu = malloc(n * sizeof(float)); fv = malloc(n * sizeof(float));
-        ds = malloc((size_t)C.vlines * DSL * sizeof(float));
-        bA = malloc((size_t)C.vlines * sizeof(float));
-        lok = malloc((size_t)C.vlines); lcol = malloc((size_t)C.vlines);
-        nds = malloc((size_t)C.vlines * sizeof(int));
-    }
-    dctx_t c = { f, C.hstart, C.hstart + C.width, W, (C.hstart - 4) & ~3, (C.hstart + C.width + 4 + 3) & ~3,
-                 255.f / (float)(C.white - C.black), (float)C.black, 0,
-                 yb, yd, fu, fv, Lb, ds, bA, lok, lcol, nds };
-    if (C.comb && C.colour) par_for(NBAND, dec_p0, &c);
-    par_for(NBAND, dec_p1, &c);
-
-    double bsum = 0; int bn = 0, nd = 0;
-    for (int k = 0; k < C.vlines; k++) {
-        if (bA[k] >= 0) { bsum += bA[k]; bn++; }
-        int m = nds[k] < 16384 - nd ? nds[k] : 16384 - nd;    /* the first 16384 in line order */
-        if (m > 0) { memmove(ds + nd, ds + (size_t)k * DSL, m * sizeof(float)); nd += m; }
-    }
-    if (bn) { st_burst += bsum / bn; st_burst_n += 1; }
-    /* Comb detail is kept only where it stands above the noise (coring), or the comb's extra
-       sharpness comes with extra grain: the band it recovers is where FM noise is strongest.
-       Most of a picture is flat, so the median |detail| tracks the noise: sigma ~ median / 0.6745. */
-    if (nd > 200) c.T = C.core_k * hist_median(ds, nd, 0.02f) / 0.6745f;
-    par_for(NBAND, dec_p2, &c);
-}
-
+/* Decodes one field, in slices as its lines come in: a row needs its line and the ones above and
+   below (the comb), so rows go as soon as the line below is in, and the rest when the field is
+   complete. Each row comes out the same whatever the slices: the comb's coring threshold for a
+   band of rows comes from the noise of the rows above it (nw_median). Single thread, so the
+   previous field is always the one before. */
 static void *decoder_thr(void *arg)
 {
     (void)arg;
+    const int W = C.width, NL = C.vlines;
+    size_t n = (size_t)NL * W;
+    float *Lb = malloc(sizeof(float) * FLINES * SPL);
+    float *yb = malloc(n * sizeof(float)), *yd = malloc(n * sizeof(float));
+    float *fu = malloc(n * sizeof(float)), *fv = malloc(n * sizeof(float));
+    float *dsb[2] = { malloc((size_t)NL * DSL * sizeof(float)), malloc((size_t)NL * DSL * sizeof(float)) };
+    int *ndsb[2] = { calloc(NL, sizeof(int)), calloc(NL, sizeof(int)) };
+    float *bA = malloc((size_t)NL * sizeof(float));
+    uint8_t *lok = malloc((size_t)NL), *lcol = malloc((size_t)NL);
+    float *Tb = malloc(((size_t)NL / NWB + 1) * sizeof(float));
+    nwin_t *nw = malloc(sizeof *nw);
+    long dseq = 0;
+    int cur = 0, have_prev = 0;
     for (;;) {
+        /* the next field in order, as soon as the sync stage has started it */
         field_t *f = NULL;
         pthread_mutex_lock(&mx);
         for (;;) {
-            for (int i = 0; i < NFIELD; i++)
-                if (fields[i].state == S_FILLED && (!f || fields[i].seq < f->seq)) f = &fields[i];
-            if (f) { f->state = S_DECODING; break; }
+            field_t *c = &fields[dseq % NFIELD];
+            if (c->seq == dseq && (c->state == S_BUSY || c->state == S_FILLED)) { f = c; break; }
             if (sync_done || quit) break;
             pthread_cond_wait(&cv, &mx);
         }
         pthread_mutex_unlock(&mx);
         if (!f) break;
-        if (g_timing) f->t_c0 = mono_now();
-        decode_field(f);
-        if (g_timing) f->t_c1 = mono_now();
-        pthread_mutex_lock(&mx);
-        f->state = S_DECODED;
-        wake();
-        pthread_mutex_unlock(&mx);
+        dseq++;
+
+        float *ds = dsb[cur];
+        int *nds = ndsb[cur];
+        nw_start(nw, NWIN_CORE, 0.02f, ds, nds, have_prev ? dsb[cur ^ 1] : NULL, have_prev ? ndsb[cur ^ 1] : NULL, NL);
+        dctx_t c = { f, C.hstart, C.hstart + C.width, W, (C.hstart - 4) & ~3, (C.hstart + C.width + 4 + 3) & ~3,
+                     0, 0, 0, 0, 0,
+                     255.f / (float)(C.white - C.black), (float)C.black, Tb,
+                     yb, yd, fu, fv, Lb, ds, bA, lok, lcol, nds };
+        int kd = 0, ld = C.vstart - 1 < 0 ? 0 : C.vstart - 1, tbd = 0, fin = 0;
+        while (!fin) {
+            int nl;
+            pthread_mutex_lock(&mx);
+            for (;;) {
+                fin = f->state == S_FILLED;
+                nl = f->avail;
+                /* rows decodable: line vstart+k needs line vstart+k+1, until the field is complete */
+                int kmax = fin ? NL : nl - 1 - C.vstart;
+                if (fin || kmax > kd || quit) break;
+                pthread_cond_wait(&cv, &mx);
+            }
+            int q = quit;
+            pthread_mutex_unlock(&mx);
+            if (q) break;
+            int kmax = fin ? NL : nl - 1 - C.vstart;
+            if (kmax > NL) kmax = NL;
+            if (kmax <= kd && !fin) continue;
+            if (fin && g_timing) f->t_c0 = mono_now();
+            c.nl = nl;
+            c.k_lo = kd; c.k_hi = kmax < kd ? kd : kmax;
+            /* comb brightness for the lines these rows look at (up to the one below the last) */
+            int lmax = C.vstart + c.k_hi + 1;
+            if (lmax > nl) lmax = nl;
+            if (lmax > FLINES) lmax = FLINES;
+            c.l_lo = ld; c.l_hi = lmax > ld ? lmax : ld;
+            if (C.comb && C.colour) par_for(NBAND, dec_p0, &c);
+            ld = c.l_hi;
+            par_for(NBAND, dec_p1, &c);
+            /* Comb detail is kept only where it stands above the noise (coring), or the comb's
+               extra sharpness comes with extra grain: the band it recovers is where FM noise is
+               strongest. Most of a picture is flat, so the median |detail| tracks the noise:
+               sigma ~ median / 0.6745. */
+            for (; tbd * NWB < c.k_hi; tbd++) {
+                float m = nw_median(nw, tbd * NWB);
+                Tb[tbd] = m >= 0 ? C.core_k * m / 0.6745f : 0;
+            }
+            par_for(NBAND, dec_p2, &c);
+            kd = c.k_hi;
+            pthread_mutex_lock(&mx);
+            f->ndec = kd;
+            if (fin) {
+                if (g_timing) f->t_c1 = mono_now();
+                f->state = S_DECODED;
+            }
+            wake();
+            pthread_mutex_unlock(&mx);
+        }
+        if (!fin) break;                   /* quit */
+        double bsum = 0; int bn = 0;       /* the burst level, for the stats */
+        for (int k = 0; k < NL; k++) if (bA[k] >= 0) { bsum += bA[k]; bn++; }
+        if (bn) { st_burst += bsum / bn; st_burst_n += 1; }
+        cur ^= 1;
+        have_prev = 1;
     }
     pthread_mutex_lock(&mx);
     decoders_alive--;
@@ -1991,14 +2117,19 @@ static double lat_sbox(double t)
     return (lat_state(k) * (t - b) + lat_state(k - 1) * (b - (t - E))) / E;
 }
 
-/* writer: block means of a decoded field (before noise reduction) into the ring */
-static void lat_push(const field_t *f)
+/* writer: block means of a field's rows [0, R), before noise reduction, as they're decoded. The
+   noise reduction runs 3 rows behind the decoded ones (tnr_rows), so the rows of a block row
+   that isn't complete yet are still untouched when it is. */
+static uint8_t *lat_tmp;
+static int lat_r = 0;                      /* block rows done of the field in progress */
+static void lat_rows(const field_t *f, int R)
 {
     if (!lat_lum) return;
     const int W = C.width, gw = lat_gw, gh = lat_gh;
-    static uint8_t *tmp;
-    if (!tmp) tmp = malloc((size_t)gw * gh);
-    for (int r = 0; r < gh; r++)
+    if (!lat_tmp) lat_tmp = malloc((size_t)gw * gh);
+    uint8_t *tmp = lat_tmp;
+    int rmax = R / LAT_BY < gh ? R / LAT_BY : gh;
+    for (int r = lat_r; r < rmax; r++)
         for (int c = 0; c < gw; c++) {
             int sum = 0;
             for (int y = 0; y < LAT_BY; y++) {
@@ -2007,6 +2138,17 @@ static void lat_push(const field_t *f)
             }
             tmp[r * gw + c] = (uint8_t)(sum / (256 * LAT_BY * (LAT_BX / 2)));
         }
+    if (rmax > lat_r) lat_r = rmax;
+}
+
+/* writer: a complete field's block means into the ring */
+static void lat_push(const field_t *f)
+{
+    lat_rows(f, C.vlines);
+    lat_r = 0;
+    if (!lat_lum) return;
+    const int gw = lat_gw, gh = lat_gh;
+    uint8_t *tmp = lat_tmp;
     double H = Lin / C.fs;
     double tend = lat_file ? f->ts : f->tarr;    /* live: arrival time (mono); file: input time */
     pthread_mutex_lock(&latmx);
@@ -2518,6 +2660,7 @@ typedef struct {
     uint8_t *frame;
     const dfield_t *c, *p1, *p2, *p3;
     int W, NL, ok1, ok2, ok3;
+    int klo, khi, jlo, jhi;   /* this slice: field lines to copy, missing rows to fill */
     float T0, T1;
     float *samp;      /* per missing row: up to DSL noise samples */
     int *ns;
@@ -2536,8 +2679,10 @@ static void deint_band(void *vc, int bi)
     int16_t aw[W];
     float *dA = dbuf[0], *dB = dbuf[1];
     int j0, j1, last_kb = -1;
-    band(bi, NL, &j0, &j1);
-    for (int k = j0; k < j1; k++) memcpy(d->frame + (size_t)(2 * k + p) * rowb, c->rgb + k * rowb, rowb);
+    band(bi, d->khi - d->klo, &j0, &j1);
+    for (int k = d->klo + j0; k < d->klo + j1; k++) memcpy(d->frame + (size_t)(2 * k + p) * rowb, c->rgb + k * rowb, rowb);
+    band(bi, d->jhi - d->jlo, &j0, &j1);
+    j0 += d->jlo; j1 += d->jlo;
     for (int jr = j0; jr < j1; jr++) {
         const int r = 2 * jr + 1 - p;
         d->ns[jr] = 0;
@@ -2598,31 +2743,60 @@ static void deint_band(void *vc, int bi)
     }
 }
 
-static void deinterlace(uint8_t *frame, const dfield_t *c, const dfield_t *p1, const dfield_t *p2,
+/* in slices: deint_begin, then deint_rows as the field's lines are ready (noise-reduced, in c),
+   deint_end once the frame is complete. Rows come out the same whatever the slices: the
+   thresholds come from the frames before. */
+static deint_ctx_t dei;
+static int dei_k, dei_j;          /* field lines copied, missing rows filled */
+
+static void deint_begin(uint8_t *frame, const dfield_t *c, const dfield_t *p1, const dfield_t *p2,
                         const dfield_t *p3, int W, int NL)
 {
     static float *samp;
     static int *ns;
-    if (!samp) { samp = malloc((size_t)NL * DSL * sizeof(float)); ns = malloc((size_t)NL * sizeof(int)); }
+    if (!samp) { samp = malloc((size_t)NL * DSL * sizeof(float)); ns = calloc((size_t)NL, sizeof(int)); }
     const int p = c->parity;
-    deint_ctx_t d;
-    d.frame = frame; d.c = c; d.p1 = p1; d.p2 = p2; d.p3 = p3; d.W = W; d.NL = NL;
+    deint_ctx_t *d = &dei;
+    d->frame = frame; d->c = c; d->p1 = p1; d->p2 = p2; d->p3 = p3; d->W = W; d->NL = NL;
     /* history usable only if the fields are consecutive with alternating parity */
-    d.ok1 = p1 && p1->seq == c->seq - 1 && p1->parity != p;
-    d.ok2 = d.ok1 && p2 && p2->seq == c->seq - 2 && p2->parity == p;
-    d.ok3 = d.ok2 && p3 && p3->seq == c->seq - 3 && p3->parity != p;
+    d->ok1 = p1 && p1->seq == c->seq - 1 && p1->parity != p;
+    d->ok2 = d->ok1 && p2 && p2->seq == c->seq - 2 && p2->parity == p;
+    d->ok3 = d->ok2 && p3 && p3->seq == c->seq - 3 && p3->parity != p;
     /* blend from weave (still) to interpolation (moving) between T0 and T1; tuned on the drone
        captures: OSD shimmer -33% against line doubling while combing on motion stays below it */
-    d.T0 = fmaxf(4.f, 2.5f * deint_noise); d.T1 = d.T0 + fmaxf(8.f, 3.f * deint_noise);
-    d.samp = samp; d.ns = ns;
-    par_for(NBAND, deint_band, &d);
+    d->T0 = fmaxf(4.f, 2.5f * deint_noise); d->T1 = d->T0 + fmaxf(8.f, 3.f * deint_noise);
+    d->samp = samp; d->ns = ns;
+    dei_k = dei_j = 0;
+}
+
+/* lines [0, nk) of the field are final; returns the frame rows final from the top */
+static int deint_rows(int nk)
+{
+    deint_ctx_t *d = &dei;
+    const int NL = d->NL, p = d->c->parity;
+    if (nk > NL) nk = NL;
+    /* missing row j sits between field lines (2j - p) / 2 and (2j + 2 - p) / 2: it needs the lower
+       one, unless that's past the bottom */
+    int nj = nk >= NL ? NL : (p ? nk : nk - 1);
+    if (nj < dei_j) nj = dei_j;
+    d->klo = dei_k; d->khi = nk; d->jlo = dei_j; d->jhi = nj;
+    if (nk > dei_k || nj > dei_j) par_for(NBAND, deint_band, d);
+    dei_k = nk; dei_j = nj;
+    int r = 2 * nj + 1 - p, rk = 2 * nk + p;          /* first row not final, odd / even */
+    r = r < rk ? r : rk;
+    return r > 2 * NL ? 2 * NL : r;
+}
+
+static void deint_end(void)
+{
+    deint_ctx_t *d = &dei;
     /* noise: the first 4096 samples in row order */
     int n = 0;
-    for (int j = 0; j < NL && n < 4096; j++) {
-        int m = ns[j] < 4096 - n ? ns[j] : 4096 - n;
-        if (m > 0) { memmove(samp + n, samp + (size_t)j * DSL, m * sizeof(float)); n += m; }
+    for (int j = 0; j < d->NL && n < 4096; j++) {
+        int m = d->ns[j] < 4096 - n ? d->ns[j] : 4096 - n;
+        if (m > 0) { memmove(d->samp + n, d->samp + (size_t)j * DSL, m * sizeof(float)); n += m; }
     }
-    if (n > 200) deint_noise = 0.9f * deint_noise + 0.1f * hist_median(samp, n, 0.02f);
+    if (n > 200) deint_noise = 0.9f * deint_noise + 0.1f * hist_median(d->samp, n, 0.02f);
 }
 
 /* Temporal noise reduction and sparkle repair. Each field is blended with a running average of
@@ -2649,17 +2823,19 @@ typedef struct {
     int W, NL, hist;
     float *yc, *hc, *hp, *dh, *ns, *nsc;
     int *nns;
-    float sd, thr, k, T0, T1, sthr;
+    float k;
+    struct tnr_th { float sd, thr, T0, T1, sthr; } *th;    /* thresholds per band of NWB rows */
+    int lo, hi;                 /* rows this pass covers */
 } tnr_ctx_t;
+#define TNR_ROWS(t, k) int k##0_, k##1_; band(bi, (t)->hi - (t)->lo, &k##0_, &k##1_); \
+    for (int k = (t)->lo + k##0_; k < (t)->lo + k##1_; k++)
 
 /* pass A: luma, horizontal 3-sums of current and average, noise samples (row Laplacian) */
 static void tnr_pa(void *vc, int bi)
 {
     tnr_ctx_t *t = vc;
     const int W = t->W;
-    int k0, k1;
-    band(bi, t->NL, &k0, &k1);
-    for (int k = k0; k < k1; k++) {
+    TNR_ROWS(t, k) {
         const uint8_t *px = t->rgb + (size_t)k * W * 3;
         float *yc = t->yc + (size_t)k * W, *hc = t->hc + (size_t)k * W, *hp = t->hp + (size_t)k * W;
         const float *yp = t->a->y + (size_t)k * W;
@@ -2680,9 +2856,7 @@ static void tnr_pn(void *vc, int bi)
 {
     tnr_ctx_t *t = vc;
     const int W = t->W, NL = t->NL;
-    int k0, k1;
-    band(bi, NL, &k0, &k1);
-    for (int k = k0; k < k1; k++) {
+    TNR_ROWS(t, k) {
         t->nns[k] = 0;
         if (k == 0 || k + 1 >= NL) continue;
         const float *yc = t->yc + (size_t)k * W, *yu = yc - W, *yd = yc + W;
@@ -2704,11 +2878,9 @@ static void tnr_pb(void *vc, int bi)
 {
     tnr_ctx_t *t = vc;
     const int W = t->W, NL = t->NL;
-    const float clip = 4.f * t->sd;
     float d[W + 8];
-    int k0, k1;
-    band(bi, NL, &k0, &k1);
-    for (int k = k0; k < k1; k++) {
+    TNR_ROWS(t, k) {
+        const float clip = 4.f * t->th[k / NWB].sd;
         int ku = k > 0 ? k - 1 : k, kd = k + 1 < NL ? k + 1 : k;
         const float *c0 = t->hc + (size_t)ku * W, *c1 = t->hc + (size_t)k * W, *c2 = t->hc + (size_t)kd * W;
         const float *p0 = t->hp + (size_t)ku * W, *p1 = t->hp + (size_t)k * W, *p2 = t->hp + (size_t)kd * W;
@@ -2726,10 +2898,9 @@ static void tnr_pc(void *vc, int bi)
 {
     tnr_ctx_t *t = vc;
     const int W = t->W, NL = t->NL;
-    const float T0 = t->T0, T1 = t->T1, kmax = t->k, thr = t->thr;
-    int k0, k1;
-    band(bi, NL, &k0, &k1);
-    for (int k = k0; k < k1; k++) {
+    const float kmax = t->k;
+    TNR_ROWS(t, k) {
+        const float T0 = t->th[k / NWB].T0, T1 = t->th[k / NWB].T1, thr = t->th[k / NWB].thr;
         uint8_t *px = t->rgb + (size_t)k * W * 3;
         float *ar = t->a->rgb + (size_t)k * W * 3, *ay = t->a->y + (size_t)k * W;
         const uint8_t *cu = t->cin + (size_t)(k > 0 ? k - 1 : k) * W * 3;
@@ -2760,7 +2931,7 @@ static void tnr_pc(void *vc, int bi)
             M0[x] = 0.5f * (u0 + d0); M1[x] = 0.5f * (u1 + d1); M2[x] = 0.5f * (u2 + d2);
             AG[x] = fmaxf(fabsf(u0 - d0), fmaxf(fabsf(u1 - d1), fabsf(u2 - d2)));   /* above vs below */
         }
-        const float h = 0.5f * thr, sthr = t->sthr;
+        const float h = 0.5f * thr, sthr = t->th[k / NWB].sthr;
         for (int x = 0; x < W; x++) {
             /* colour distances (max over R, G, B): most sparkles on a weak signal are coloured dots */
             const float e = fmaxf(fabsf(C0[x] - A0[x]), fmaxf(fabsf(C1[x] - A1[x]), fabsf(C2[x] - A2[x])));     /* new vs average */
@@ -2785,47 +2956,88 @@ static void tnr_pc(void *vc, int bi)
     }
 }
 
-static void tnr_field(uint8_t *rgb, int W, int NL, int parity, long seq)
+/* In slices: tnr_begin, tnr_rows as the field's rows are decoded, tnr_end. Each pass looks at
+   neighbouring rows (A: none; the noise samples and B: one each side; C: two, through B), so each
+   runs as far as its neighbours are ready, and everything once the field is complete. A band's
+   noise thresholds come from the rows above it (nw_median, the previous field's near the top), so
+   rows come out the same whatever the slices. */
+static tnr_ctx_t tnr;
+static int tnr_na, tnr_nn, tnr_nb, tnr_nc, tnr_nt;   /* rows done by each pass; bands with thresholds */
+static long tnr_seq;
+static nwin_t tnr_w, tnr_wc;                          /* noise windows: luma, colour */
+static float *tnr_nsb[2], *tnr_nscb[2];               /* noise samples per row: this field, previous */
+static int *tnr_nnsb[2], tnr_cur = 0, tnr_prev = 0;
+
+static void tnr_begin(uint8_t *rgb, int W, int NL, int parity, long seq)
 {
     static tnr_acc_t acc[2];
-    static float *yc, *hc, *hp, *dh, *ns, *nsc;
+    static float *yc, *hc, *hp, *dh;
     static uint8_t *cin;
-    static int *nns;
+    static struct tnr_th *th;
     if (!yc) {
         size_t n = (size_t)W * NL;
         for (int i = 0; i < 2; i++) {
             acc[i].rgb = malloc(n * 3 * sizeof(float)); acc[i].y = malloc(n * sizeof(float)); acc[i].seq = -10;
+            tnr_nsb[i] = malloc((size_t)NL * DSL * sizeof(float)); tnr_nscb[i] = malloc((size_t)NL * DSL * sizeof(float));
+            tnr_nnsb[i] = calloc(NL, sizeof(int));
         }
         yc = malloc(n * sizeof(float)); hc = malloc(n * sizeof(float)); hp = malloc(n * sizeof(float));
-        dh = malloc(n * sizeof(float)); ns = malloc((size_t)NL * DSL * sizeof(float)); nns = malloc(NL * sizeof(int));
-        nsc = malloc((size_t)NL * DSL * sizeof(float)); cin = malloc(n * 3);
+        dh = malloc(n * sizeof(float)); cin = malloc(n * 3);
+        th = malloc(((size_t)NL / NWB + 1) * sizeof *th);
     }
     tnr_acc_t *a = &acc[parity & 1];
-    tnr_ctx_t t = { rgb, cin, a, W, NL, a->seq == seq - 2, yc, hc, hp, dh, ns, nsc, nns, 0, 0, C.tnr, 0, 0, 0 };
-    par_for(NBAND, tnr_pa, &t);
-    par_for(NBAND, tnr_pn, &t);
-    int n = 0;
-    for (int k = 0; k < NL; k++) {
-        if (nns[k]) {
-            memmove(ns + n, ns + (size_t)k * DSL, nns[k] * sizeof(float));
-            memmove(nsc + n, nsc + (size_t)k * DSL, nns[k] * sizeof(float));
-            n += nns[k];
-        }
+    const int c = tnr_cur, pv = c ^ 1;
+    tnr_ctx_t t = { rgb, cin, a, W, NL, a->seq == seq - 2, yc, hc, hp, dh, tnr_nsb[c], tnr_nscb[c], tnr_nnsb[c],
+                    C.tnr, th, 0, 0 };
+    tnr = t;
+    tnr_seq = seq;
+    tnr_na = tnr_nn = tnr_nb = tnr_nc = tnr_nt = 0;
+    nw_start(&tnr_w, NWIN_TNR, 0.02f, tnr_nsb[c], tnr_nnsb[c], tnr_prev ? tnr_nsb[pv] : NULL, tnr_prev ? tnr_nnsb[pv] : NULL, NL);
+    nw_start(&tnr_wc, NWIN_TNR, 0.02f, tnr_nscb[c], tnr_nnsb[c], tnr_prev ? tnr_nscb[pv] : NULL, tnr_prev ? tnr_nnsb[pv] : NULL, NL);
+}
+
+static void tnr_pass(void (*fn)(void *, int), int *done, int upto)
+{
+    if (upto <= *done) return;
+    tnr.lo = *done; tnr.hi = upto;
+    par_for(NBAND, fn, &tnr);
+    *done = upto;
+}
+
+/* rows [0, R) decoded (all once fin); returns the rows final */
+static int tnr_rows(int R, int fin)
+{
+    const int NL = tnr.NL;
+    if (fin) R = NL;
+    tnr_pass(tnr_pa, &tnr_na, R);
+    tnr_pass(tnr_pn, &tnr_nn, fin ? NL : R - 1);
+    /* thresholds for the bands whose rows B and C may now reach, from the noise samples above */
+    for (; tnr_nt * NWB < (fin ? NL : tnr_nn); tnr_nt++) {
+        /* pixel noise sigma from the vertical Laplacian (var = 1.5 sigma^2; picture detail biases
+           it up a little); the 3x3-mean difference of two such fields has sigma*sqrt(2)/3 */
+        float m = nw_median(&tnr_w, tnr_nt * NWB), mc = nw_median(&tnr_wc, tnr_nt * NWB);
+        float sig = m >= 0 ? m / 0.6745f / 1.2247f : 4.f;
+        if (sig < 1.f) sig = 1.f;
+        struct tnr_th *h = &tnr.th[tnr_nt];
+        h->sd = sig * 0.4714f;
+        h->T0 = 1.0f * h->sd + 1.f;
+        h->T1 = h->T0 + 1.5f * h->sd + 2.f;
+        /* sparkle test threshold, on the colour distance: from the same Laplacian over R, G, B (max) */
+        float sigc = mc >= 0 ? mc / 0.6745f / 1.2247f : 6.f;
+        h->thr = fmaxf(16.f, 3.5f * sigc);
+        h->sthr = fmaxf(24.f, 4.f * sigc);
     }
-    /* pixel noise sigma from the vertical Laplacian (var = 1.5 sigma^2; picture detail biases it
-       up a little); the 3x3-mean difference of two such fields has sigma*sqrt(2)/3 */
-    float sig = n > 200 ? hist_median(ns, n, 0.02f) / 0.6745f / 1.2247f : 4.f;
-    if (sig < 1.f) sig = 1.f;
-    t.sd = sig * 0.4714f;
-    t.T0 = 1.0f * t.sd + 1.f;
-    t.T1 = t.T0 + 1.5f * t.sd + 2.f;
-    /* sparkle test threshold, on the colour distance: from the same Laplacian over R, G, B (max) */
-    float sigc = n > 200 ? hist_median(nsc, n, 0.02f) / 0.6745f / 1.2247f : 6.f;
-    t.thr = fmaxf(16.f, 3.5f * sigc);
-    t.sthr = fmaxf(24.f, 4.f * sigc);
-    if (t.hist) par_for(NBAND, tnr_pb, &t);
-    par_for(NBAND, tnr_pc, &t);
-    a->seq = seq;
+    if (tnr.hist) tnr_pass(tnr_pb, &tnr_nb, fin ? NL : R - 1);
+    else tnr_nb = fin ? NL : R - 1;
+    tnr_pass(tnr_pc, &tnr_nc, fin ? NL : tnr_nb - 2);
+    return tnr_nc;
+}
+
+static void tnr_end(void)
+{
+    tnr.a->seq = tnr_seq;
+    tnr_cur ^= 1;              /* this field's noise samples serve the next one's top rows */
+    tnr_prev = 1;
 }
 
 /* a finished frame to the window, or to stdout; with --tee to both (`fpvrx --window --tee | ffplay`
@@ -2840,12 +3052,24 @@ static int out_frame(const uint8_t *frame, size_t n, double tref)
     return C.nulout || write_full(1, frame, n);
 }
 
+/* Slices: a field comes from the decoder in pieces, as each USB block's lines are decoded. Each
+   piece goes through noise reduction and deinterlacing at once, and the frame rows it completes
+   are shown in the window straight away (stdout and the recorders get whole frames). The top of
+   the picture is then on screen up to a field (~17 ms) before the bottom has even arrived: on
+   average half a field sooner than waiting for the whole frame. A row's pixels don't depend on
+   the slicing (--no-slices gives the same bytes). The OSD is drawn over a copy of the whole frame
+   for each slice, and only the slice's rows are taken from it, as its panels are translucent. */
+#define SLICE_MIN 32            /* frame rows: fewer wait for the next slice */
+
 static void *writer_thr(void *arg)
 {
     (void)arg;
     const int W = C.width, H = 2 * C.vlines;
-    const size_t rowb = (size_t)W * 3;
-    uint8_t *frame = calloc((size_t)H * rowb, 1);
+    const size_t rowb = (size_t)W * 3, fsz = (size_t)H * rowb;
+    uint8_t *frame = calloc(fsz, 1);      /* the picture */
+    uint8_t *out = calloc(fsz, 1);        /* what's shown: the picture with the OSD, slice by slice */
+    uint8_t *osd = calloc(fsz, 1);        /* scratch: the whole picture with the OSD drawn over it */
+    const int osd_env = getenv("FPVRX_OSD") != NULL;   /* FPVRX_OSD: layout check on files */
     long next = 0, nout = 0, nvid = 0;
     dfield_t dh[4];                                    /* current + the three before it */
     for (int i = 0; i < 4; i++) {
@@ -2855,13 +3079,21 @@ static void *writer_thr(void *arg)
         dh[i].parity = 0;
     }
     double last_field = mono_now(), last_status = 0, fps_t0 = mono_now(), fps = 0, lat = 0;
+    /* the field in progress */
+    field_t *f = NULL;
+    int seen = 0, nh = 0, rshown = 0, p = 0, lat_f = 0, rmeas = 0;
+    double rage_sum = 0; long rage_n = 0;              /* FPVRX_TIMING: rows' age when final */
     for (;;) {
-        field_t *f = NULL;
-        int stop = 0;
+        field_t *g = NULL;
+        int R = 0, fin = 0, stop = 0, fav = 0;
+        double ftarr = 0;
         pthread_mutex_lock(&mx);
         for (;;) {
             field_t *c = &fields[next % NFIELD];
-            if (c->seq == next && c->state == S_DECODED) { f = c; break; }
+            if (c->seq == next && c->state != S_FREE && (c->state == S_DECODED || c->ndec > seen)) {
+                g = c; R = c->ndec; fin = c->state == S_DECODED; ftarr = c->tarr; fav = c->avail;
+                break;
+            }
             if (decoders_alive == 0 || quit) { stop = 1; break; }
             if (!g_live) { pthread_cond_wait(&cv, &mx); continue; }
             /* live: wake at least every 33 ms so status screens keep updating */
@@ -2874,8 +3106,8 @@ static void *writer_thr(void *arg)
         pthread_mutex_unlock(&mx);
         if (stop) break;
 
-        if (!f) {
-            /* no video field ready: scan screen, or "no signal" after half a second */
+        if (!g) {
+            /* no video ready: scan screen, or "no signal" after half a second */
             double now = mono_now();
             ui_t u;
             pthread_mutex_lock(&uimx);
@@ -2895,8 +3127,8 @@ static void *writer_thr(void *arg)
             }
             if (now - last_status < 1.0 / 30) continue;
             last_status = now;
-            render_status(frame, W, H, &u);
-            if (!out_frame(frame, (size_t)H * rowb, 0)) {
+            render_status(out, W, H, &u);
+            if (!out_frame(out, fsz, 0)) {
                 pthread_mutex_lock(&mx); quit = 1; wake(); pthread_mutex_unlock(&mx);
                 break;
             }
@@ -2905,44 +3137,90 @@ static void *writer_thr(void *arg)
         last_field = mono_now();
         const double tw0 = last_field;
 
-        int p = f->parity ^ C.swap;
-        if (lat_on) lat_push(f);                      /* latency test: before noise reduction */
-        if (C.tnr > 0) tnr_field(f->rgb, W, C.vlines, p, f->seq);
+        if (!f) {               /* a new field */
+            f = g;
+            seen = nh = rshown = rmeas = 0;
+            p = f->parity ^ C.swap;
+            lat_f = lat_on;
+            if (C.tnr > 0) tnr_begin(f->rgb, W, C.vlines, p, f->seq);
+            if (C.weave == 0) {
+                dfield_t t = dh[3]; dh[3] = dh[2]; dh[2] = dh[1]; dh[1] = dh[0]; dh[0] = t;
+                dh[0].parity = p;
+                dh[0].seq = f->seq;
+                deint_begin(frame, &dh[0], &dh[1], &dh[2], &dh[3], W, C.vlines);
+            }
+        }
+        if (lat_f) lat_rows(f, R);                     /* latency test: before noise reduction */
+        int nk = C.tnr > 0 ? tnr_rows(R, fin) : R;     /* field rows final */
+        int rfin;                                      /* frame rows final, from the top */
         if (C.weave == 0) {
-            dfield_t t = dh[3]; dh[3] = dh[2]; dh[2] = dh[1]; dh[1] = dh[0]; dh[0] = t;
-            memcpy(dh[0].rgb, f->rgb, (size_t)C.vlines * rowb);
-            for (size_t i = 0; i < (size_t)C.vlines * W; i++) dh[0].y[i] = luma8(f->rgb + 3 * i);
-            dh[0].parity = p;
-            dh[0].seq = f->seq;
-            deinterlace(frame, &dh[0], &dh[1], &dh[2], &dh[3], W, C.vlines);
+            memcpy(dh[0].rgb + (size_t)nh * rowb, f->rgb + (size_t)nh * rowb, (size_t)(nk - nh) * rowb);
+            for (size_t i = (size_t)nh * W; i < (size_t)nk * W; i++) dh[0].y[i] = luma8(f->rgb + 3 * i);
+            rfin = deint_rows(nk);
         } else {
-            for (int k = 0; k < C.vlines; k++) {
+            for (int k = nh; k < nk; k++) {
                 const uint8_t *src = f->rgb + k * rowb;
                 int r = 2 * k + p;
                 memcpy(frame + r * rowb, src, rowb);
                 if (C.weave == 2 && r + 1 < H) memcpy(frame + (r + 1) * rowb, src, rowb);
+                if (C.weave == 2 && p == 1 && k == 0) memcpy(frame, src, rowb);
             }
-            if (C.weave == 2 && p == 1) memcpy(frame, f->rgb, rowb);
+            rfin = 2 * nk + p < H ? 2 * nk + p : H;
         }
-        double ftarr = f->tarr;
+        nh = nk;
+        seen = R;
+        if (fin) rfin = H;
+        if (g_debug > 2) fprintf(stderr, "slice %ld: %d rows decoded, %d final, frame rows %d%s\n",
+                                 next, R, nk, rfin, fin ? " (complete)" : "");
+        if (g_slice_step) { pthread_mutex_lock(&mx); wr_seq = f->seq; wr_rows = R; wake(); pthread_mutex_unlock(&mx); }
         const double tdei = g_timing ? mono_now() : 0;
+        if (g_timing && ftarr > 0 && rfin > rmeas) {
+            /* how long each frame row waited, from its (lower) line's USB arrival until final here:
+               the newest line arrived at ftarr, the ones above a line period apart */
+            const double Hl = Lin / C.fs;
+            for (int r = rmeas; r < rfin; r++) {
+                int ln = C.vstart + (r + 1) / 2;
+                rage_sum += tdei - (ftarr - (fav - 1 - ln) * Hl);
+            }
+            rage_n += rfin - rmeas;
+            rmeas = rfin;
+        }
         const double fst[8] = { f->tarr, f->t_blk, f->t_rd, f->t_d0, f->t_d1, f->t_emit, f->t_c0, f->t_c1 };
 
-        pthread_mutex_lock(&mx);
-        f->state = S_FREE;
-        wake();
-        pthread_mutex_unlock(&mx);
-        next++;
-
-        rec_push(&RS[0], frame, !g_live);             /* clean: the camera picture + Betaflight OSD */
-        if (g_live || getenv("FPVRX_OSD"))
-            draw_rx_osd(frame, W, H, fps, lat, ftarr > 0 ? ftarr + (wall_now() - mono_now()) : wall_now());   /* FPVRX_OSD: layout check on files */
-        rec_push(&RS[1], frame, !g_live);             /* stats: with the receiver overlays */
-        if (g_live || getenv("FPVRX_OSD")) draw_rec_ind(frame, W, H);
+        if (fin) {
+            if (C.tnr > 0) tnr_end();
+            if (C.weave == 0) deint_end();
+            if (lat_f) lat_push(f);
+            pthread_mutex_lock(&mx);
+            f->state = S_FREE;
+            wake();
+            pthread_mutex_unlock(&mx);
+            f = NULL;
+            seen = 0;                                  /* the next field's rows count from 0 */
+            next++;
+            rec_push(&RS[0], frame, !g_live);         /* clean: the camera picture + Betaflight OSD */
+        }
+        /* a slice to the window when there's enough of it; the rest of the field with the last one */
+        if (!fin && !((g_disp || g_slice_step) && rfin - rshown >= SLICE_MIN)) continue;
+        const int osd_on = g_live || osd_env;
+        const uint8_t *src = frame;
+        if (osd_on) {
+            memcpy(osd, frame, fsz);
+            draw_rx_osd(osd, W, H, fps, lat, ftarr > 0 ? ftarr + (wall_now() - mono_now()) : wall_now());
+            if (fin) rec_push(&RS[1], osd, !g_live);  /* stats: with the receiver overlays */
+            draw_rec_ind(osd, W, H);
+            src = osd;
+        } else if (fin) rec_push(&RS[1], frame, !g_live);
+        memcpy(out + (size_t)rshown * rowb, src + (size_t)rshown * rowb, (size_t)(rfin - rshown) * rowb);
+        rshown = rfin;
+        if (!fin) {
+            if (g_disp) disp_present(g_disp, out, ftarr);
+            continue;
+        }
         const double tosd = g_timing ? mono_now() : 0;
 
-        if (C.snap && nout == C.snap_frame) write_ppm(C.snap, frame, W, H);
-        if (!out_frame(frame, (size_t)H * rowb, ftarr)) {
+        if (C.snap && nout == C.snap_frame) write_ppm(C.snap, out, W, H);
+        if (!out_frame(out, fsz, ftarr)) {
             pthread_mutex_lock(&mx);
             quit = 1;
             wake();
@@ -2978,6 +3256,9 @@ static void *writer_thr(void *arg)
                 for (int i = 0; i < NST; i++)
                     o += snprintf(out + o, sizeof out - o, "%s %s %.1f/%.1f", i ? "," : "", nm[i], sum[i] / cnt * 1e3, mxv[i] * 1e3);
                 logmsg("%s\n", out);
+                if (rage_n) logmsg("timing: picture rows final %.1f ms after their line's USB arrival, on average (%s)\n",
+                                   rage_sum / rage_n * 1e3, g_slices ? "in slices" : "whole frames");
+                rage_sum = 0; rage_n = 0;
                 if (g_disp) {               /* the compositor's side: committed -> on screen */
                     static disp_stats_t p0;
                     disp_stats_t ds;
@@ -2998,7 +3279,7 @@ static void *writer_thr(void *arg)
         if (now - fps_t0 >= 1.0) { fps = nvid / (now - fps_t0); nvid = 0; fps_t0 = now; }
         g_fps_out = fps; g_lag = lat;
     }
-    free(frame);
+    free(frame); free(out); free(osd);
     pthread_mutex_lock(&mx);
     writer_done = 1;
     wake();
@@ -4087,7 +4368,7 @@ static void usage(void)
         "  --lat-t0 S        from a file: the sequence started S seconds after its first sample\n"
         "                    (a dump taken during a latency test has it in its .txt as lat_t0)\n"
         "  --workers N       demod threads (4)\n"
-        "  --decoders N      colour decode threads (2)\n"
+        "  --decoders N      ignored (one decoder streams the fields in order)\n"
         "  --field-threads N extra threads that split each field's decode and each frame's\n"
         "                    deinterlace (4; 0 = none). Cuts the lag by ~4 ms.\n"
         "  --invert 0|1      force video polarity (auto)\n"
@@ -4112,6 +4393,8 @@ static void usage(void)
         "  --tee             with --window, write the video to stdout as well (to compare with ffplay)\n"
         "  --gl              draw the window with the GPU: fullscreen, the compositor can then show each\n"
         "                    frame at once, mid-refresh (tearing), instead of at the next refresh\n"
+        "  --no-slices       show each frame in the window only once it's complete, instead of each\n"
+        "                    block's rows as they're decoded (~8 ms later on average; same pictures)\n"
         "  --capture FILE    live: save every block of raw IQ for the whole run (40 MB/s, 2.4 GB a\n"
         "                    minute), to decode a failure again offline from the same samples\n"
         "  --null            don't write video to stdout\n"
@@ -4134,7 +4417,7 @@ int main(int argc, char **argv)
         { "dump-dir", 1, 0, 41 }, { "rec-dir", 1, 0, 42 }, { "record", 0, 0, 43 },
         { "rec-codec", 1, 0, 44 }, { "rec-osd", 0, 0, 45 }, { "rec-mode", 1, 0, 46 },
         { "bb-filter", 1, 0, 48 }, { "no-comb", 0, 0, 49 }, { "comb-core", 1, 0, 50 }, { "deint", 1, 0, 51 }, { "auto-rescan", 0, 0, 52 }, { "replay", 0, 0, 53 }, { "field-threads", 1, 0, 54 }, { "tnr", 1, 0, 55 }, { "chan-bw", 1, 0, 56 }, { "latency", 0, 0, 57 }, { "lat-t0", 1, 0, 58 },
-        { "window", 0, 0, 59 }, { "fullscreen", 0, 0, 60 }, { "win-height", 1, 0, 61 }, { "title", 1, 0, 62 }, { "tee", 0, 0, 63 }, { "gl", 0, 0, 64 }, { "capture", 1, 0, 65 }, { 0, 0, 0, 0 } };
+        { "window", 0, 0, 59 }, { "fullscreen", 0, 0, 60 }, { "win-height", 1, 0, 61 }, { "title", 1, 0, 62 }, { "tee", 0, 0, 63 }, { "gl", 0, 0, 64 }, { "capture", 1, 0, 65 }, { "no-slices", 0, 0, 66 }, { 0, 0, 0, 0 } };
     int do_scan = 0, scan_only = 0;
     int o;
     for (int n = 0; n < SPL; n++) { C4[n] = c4[n & 3]; S4[n] = s4[n & 3]; }
@@ -4201,6 +4484,7 @@ int main(int argc, char **argv)
         case 63: g_tee = 1; break;
         case 64: g_win = g_win_gl = 1; break;
         case 65: cap_path = optarg; break;
+        case 66: g_slices = 0; break;
         case 46:
             if (!strcmp(optarg, "clean") || !strcmp(optarg, "raw")) g_rec_mode = REC_CLEAN;
             else if (!strcmp(optarg, "stats")) g_rec_mode = REC_STATS;
@@ -4224,6 +4508,7 @@ int main(int argc, char **argv)
     /* debug: number the samples from here, as if this far into a run (positions are absolute
        sample indices, so precision bugs show only after minutes; the tests use it) */
     if (getenv("FPVRX_SAMPLE0")) acc_base = atol(getenv("FPVRX_SAMPLE0"));
+    g_slice_step = getenv("FPVRX_SLICE_STEP") != NULL;
     signal(SIGPIPE, SIG_IGN);
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
@@ -4240,8 +4525,8 @@ int main(int argc, char **argv)
     }
 
     if (!C.quiet)
-        logmsg("fs %.3f MS/s, %.2f samples/line, %d demod + %d decode threads, out %dx%d rgb24\n",
-                C.fs / 1e6, Lin, C.workers, C.decoders, C.width, 2 * C.vlines);
+        logmsg("fs %.3f MS/s, %.2f samples/line, %d demod threads, %d field threads, out %dx%d rgb24%s\n",
+                C.fs / 1e6, Lin, C.workers, pool_req, C.width, 2 * C.vlines, g_slices ? ", in slices" : "");
 
     if ((C.freq > 0 || do_scan) && !open_hackrf()) return 1;
     if (g_replay && hdev) { logmsg("--replay reads a capture from stdin; not with --hackrf/--scan\n"); return 1; }
@@ -4256,11 +4541,11 @@ int main(int argc, char **argv)
         if (!g_disp) return 1;
     }
     pthread_t rd, sy, wr, ct, wk[64], dc[64];
-    decoders_alive = C.decoders;
+    decoders_alive = 1;
     for (int i = 0; i < C.workers && i < 64; i++) pthread_create(&wk[i], NULL, worker_thr, NULL);
     pthread_create(&sy, NULL, sync_thr, NULL);
     for (int i = 0; i < pool_req && i < 32; i++) { pthread_t pt; pthread_create(&pt, NULL, pool_thr, NULL); pool_n++; }
-    for (int i = 0; i < C.decoders && i < 64; i++) pthread_create(&dc[i], NULL, decoder_thr, NULL);
+    pthread_create(&dc[0], NULL, decoder_thr, NULL);       /* one: it streams fields in order (--decoders is ignored) */
     /* the writer starts first so the scan view is on screen while scanning */
     if (!scan_only) pthread_create(&wr, NULL, writer_thr, NULL);
 
