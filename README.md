@@ -39,6 +39,10 @@ REC_MODE=clean ./fpv.sh          # record only the clean file (default: clean + 
 
 | key | action |
 |---|---|
+| `[` / `]` | previous / next channel in the current band (wraps R8 → R1) |
+| `{` / `}` | previous / next band, same channel number (only bands in `--bands`) |
+| `c` | rescan all channels now and lock onto the best video (stays put if none is found) |
+| `a` | auto-rescan on / off: rescan whenever no video has arrived for 5 s (off by default; `RESCAN=1` starts with it on) |
 | `r` | start / stop recording |
 | `s` | show / hide the stats row |
 | `b` | switch the HackRF baseband filter between 15 and 20 MHz (for A/B tests: the log prints the average SNR of each setting at every switch) |
@@ -51,6 +55,7 @@ REC_MODE=clean ./fpv.sh          # record only the clean file (default: clean + 
 |---|---|---|
 | `LNA`, `VGA`, `AMP` | 32, 30, 1 | starting gains (LNA 0–40 in steps of 8, VGA 0–62 in steps of 2, amp 0/1) |
 | `FIXED=1` | | turn off automatic frequency and gain control |
+| `RESCAN=1` | | start with auto-rescan on (see `a`) |
 | `BBF` | 20 | HackRF baseband (anti-alias) filter in MHz; libhackrf rounds down to its steps (…, 10, 12, 14, 15, 20, 24, 28) |
 | `REC=1` | | record from the start |
 | `REC_MODE` | `both` | `both`, `clean` or `stats` |
@@ -95,6 +100,7 @@ Recordings are MP4 files in `recordings/`, named like `fpv-20261205-214321-R8-59
 - **Format:** 740×480 shown at 4:3, 59.94 fps, NTSC (BT.601) colour.
 - **No-signal gaps** are cut out rather than recorded as frozen frames.
 - **Files are written as fragmented MP4**, so a recording cut short by a crash or power loss still plays.
+- **Beside each recording:** `.log`, the terminal log while it ran (time-stamped like the video's clock), and `.csv`, one row per second: time, frequency, channel, offset, lock, frame rate, SNR, ADC level and clipping, dBm, gains, filter, burst, lag, dropped samples, gain-scan flag.
 
 ## Troubleshooting
 
@@ -127,9 +133,10 @@ HackRF ─USB─> ring buffer ─> reader ─> 4 demod workers ─> sync ─> 2 
    - finds vertical sync with a flywheel and field parity.
 3. **Decode:**
    - NTSC colour, phase-locked per line to the colour burst;
+   - adaptive line comb to separate colour from brightness (sharper detail, less false colour on edges than a horizontal filter); where neighbouring lines differ it falls back to the horizontal filter. The extra detail it recovers is kept only above the picture's own noise level (`--no-comb`, `--comb-core K`);
    - chroma low-pass, luma by chroma subtraction;
    - colour killer, vertical chroma averaging.
-4. **Writer:** line-doubles each field (bob, 59.94 fps), draws the on-screen display, and sends RGB frames to stdout and to the recorders.
+4. **Writer:** motion-adaptive deinterlacing at 59.94 fps: still areas (like the Betaflight OSD) get the missing lines from the previous field at full detail; moving areas are interpolated along edges. The motion threshold follows the picture noise; only past fields are used, so it adds no delay (`--deint bob|weave` for the old behaviours). Then it draws the on-screen display, and sends RGB frames to stdout and to the recorders.
 5. **Startup scan:**
    - surveys the 5.3–5.95 GHz channel plan in 16 MHz windows (channel power per 1 MHz);
    - checks the strongest candidates for NTSC sync;

@@ -46,7 +46,8 @@ static const double FSC = 315e6 / 88.0; /* NTSC colour subcarrier */
 typedef struct {
     double fs, vid_bw, sat, black, white, tint;
     int taps, workers, decoders, invert, colour, vstart, vlines, hstart, width;
-    int weave, chroma_avg, swap, nulout, snap_frame, quiet;
+    int weave, chroma_avg, swap, nulout, snap_frame, quiet, comb;   /* weave: 0 adaptive, 1 weave, 2 bob */
+    float core_k;         /* comb detail coring threshold, x noise sigma */
     const char *snap;
     /* live HackRF */
     double freq;          /* Hz; 0 = read stdin */
@@ -59,7 +60,7 @@ static cfg_t C = {
     .fs = 20e6, .vid_bw = 4.6e6, .sat = 1.0, .black = 7.5, .white = 100.0, .tint = 0,
     .taps = 49, .workers = 4, .decoders = 2, .invert = -1, .colour = 1,
     .vstart = 20, .vlines = 240, .hstart = 148, .width = 740,
-    .weave = 0, .chroma_avg = 1, .swap = 0, .nulout = 0, .snap_frame = -1, .quiet = 0,
+    .weave = 0, .chroma_avg = 1, .comb = 1, .core_k = 2.0f, .swap = 0, .nulout = 0, .snap_frame = -1, .quiet = 0,
     .snap = NULL,
     .freq = 0, .lna = 32, .vga = 30, .amp = 1, .auto_freq = 1, .auto_gain = 1,
     .center_ire = 40, .rms_target = 40, .deadband = 150e3,
@@ -122,6 +123,10 @@ static void fmt_clock(double wall, char *out, size_t n)
     snprintf(out, n, "%02d:%02d:%02d.%02d", tm.tm_hour, tm.tm_min, tm.tm_sec, cs);
 }
 
+/* while recording: a copy of the log and a per-second stats table beside the video files */
+static FILE *rec_logf = NULL, *rec_csvf = NULL;
+static pthread_mutex_t slmx = PTHREAD_MUTEX_INITIALIZER;
+
 /* log line to stderr: "22:41:05.37 fpvrx: ...". Formatted in one piece so threads don't
    interleave; the caller supplies the newline (the scan builds some lines in parts). */
 __attribute__((format(printf, 1, 2)))
@@ -135,6 +140,9 @@ static void logmsg(const char *fmt, ...)
     vsnprintf(buf + k, sizeof buf - k, fmt, ap);
     va_end(ap);
     fputs(buf, stderr);
+    pthread_mutex_lock(&slmx);
+    if (rec_logf) fputs(buf, rec_logf);
+    pthread_mutex_unlock(&slmx);
 }
 
 enum { S_FREE, S_FILLED, S_BUSY, S_DONE, S_DECODING, S_DECODED };
@@ -357,6 +365,9 @@ static long dpos = 0;
 static int dumping = 0;
 static pthread_mutex_t dmx = PTHREAD_MUTEX_INITIALIZER;
 
+/* a rescan while live borrows the ring from the reader */
+static volatile int rd_pause = 0, rd_paused = 0;
+
 static void *reader_thr(void *arg)
 {
     (void)arg;
@@ -369,6 +380,8 @@ static void *reader_thr(void *arg)
         int q = quit;
         pthread_mutex_unlock(&mx);
         if (q) break;
+        while (rd_pause && !quit && !g_stop) { rd_paused = 1; usleep(10000); }
+        rd_paused = 0;
         memcpy(s->raw, hist, sizeof hist);
         if (!(hdev ? ring_read(s->raw + HIST * 2, BLK * 2) : read_full(0, s->raw + HIST * 2, BLK * 2))) break;
         memcpy(hist, s->raw + BLK * 2, sizeof hist);
@@ -834,18 +847,63 @@ static inline uint8_t clamp8(float x)
     return x <= 0 ? 0 : x >= 255 ? 255 : (uint8_t)(x + 0.5f);
 }
 
+/* Colour/brightness separation. NTSC puts the colour on a 3.58 MHz subcarrier inside the
+   brightness signal, and its phase flips 180 degrees from one line to the next (measured on the
+   drone's camera: 177.6). So where a line looks like its neighbours, half the difference to a
+   neighbour is pure colour and the brightness detail survives intact: a line comb. Where the
+   picture changes vertically (an edge), a comb would smear, so each sample weighs the upper and
+   lower neighbour by how closely their brightness matches, falling back to the plain horizontal
+   filter (c = v) when neither does. The result c then goes through the usual chroma demodulator and
+   low-pass, and the brightness is v minus the re-modulated colour. */
+#define COMB_T 24.0f  /* IRE: brightness mismatch at which a neighbour stops counting. Tuned on the
+                         drone captures: lower values fall back more often and score worse on
+                         false colour, sharpness and grain alike; this one keeps the slanted-edge dots
+                         of a pure comb mostly away. */
+static inline float comb_w(const float *u, int n, float L)
+{
+    float w = 1.f - fabsf(L - (u[n - 2] + 2 * u[n] + u[n + 2]) * 0.25f) * (1.f / COMB_T);
+    return w > 0 ? w : 0;
+}
+
+static inline float comb_chroma(const float *v, const float *vu, const float *vd, int n)
+{
+    float L = (v[n - 2] + 2 * v[n] + v[n + 2]) * 0.25f;        /* subcarrier notched out */
+    float wu = vu ? comb_w(vu, n, L) : 0, wd = vd ? comb_w(vd, n, L) : 0;
+    float sw = wu + wd;
+    if (sw < 1e-3f) return v[n];
+    float c = (wu * 0.5f * (v[n] - (vu ? vu[n] : 0)) + wd * 0.5f * (v[n] - (vd ? vd[n] : 0))) / sw;
+    float conf = wu > wd ? wu : wd;
+    return conf * c + (1.f - conf) * v[n];
+}
+
+static int cmpf(const void *a, const void *b);
+
 static void decode_field(field_t *f)
 {
-    float mre[SPL], mim[SPL], Y[SPL], U[SPL], V[SPL], pU[SPL], pV[SPL];
+    float mre[SPL], mim[SPL], nre[SPL], nim[SPL], U[SPL], V[SPL], pU[SPL], pV[SPL];
     int havep = 0;
-    const int a0 = C.hstart, a1 = C.hstart + C.width;
+    const int a0 = C.hstart, a1 = C.hstart + C.width, W = C.width;
     const float gain = 255.f / (float)(C.white - C.black), blk = (float)C.black;
     double bsum = 0; int bn = 0;
+    /* pass 1 keeps, per pixel: brightness without the comb's recovered detail (yb), that detail
+       (yd), and the colour (fu, fv). Pass 2 cores yd against this field's own noise level. */
+    static __thread float *yb, *yd, *fu, *fv;
+    static __thread uint8_t *lok;
+    if (!yb) {
+        size_t n = (size_t)C.vlines * W;
+        yb = malloc(n * sizeof(float)); yd = malloc(n * sizeof(float));
+        fu = malloc(n * sizeof(float)); fv = malloc(n * sizeof(float));
+        lok = malloc((size_t)C.vlines);
+    }
+    float dsamp[16384];
+    int nd = 0;
 
     for (int k = 0; k < C.vlines; k++) {
         int ln = C.vstart + k;
-        uint8_t *row = f->rgb + (size_t)k * C.width * 3;
-        if (ln >= f->nlines || ln >= FLINES) { memset(row, 0, (size_t)C.width * 3); havep = 0; continue; }
+        float *Yb = yb + (size_t)k * W - a0, *Yd = yd + (size_t)k * W - a0;
+        float *Fu = fu + (size_t)k * W - a0, *Fv = fv + (size_t)k * W - a0;
+        lok[k] = ln < f->nlines && ln < FLINES;
+        if (!lok[k]) { havep = 0; continue; }
         const float *v = f->v[ln];
 
         float bre = 0, bim = 0;
@@ -858,44 +916,68 @@ static void decode_field(field_t *f)
             float th = atan2f(bim, bre) - (float)M_PI_2 + (float)(C.tint * M_PI / 180.0);
             float cr = cosf(th), ci = -sinf(th);
             float kk = (float)C.sat * 20.f / A;
+            const float *vu = C.comb && ln - 1 >= 0 ? f->v[ln - 1] : NULL;
+            const float *vd = C.comb && ln + 1 < f->nlines && ln + 1 < FLINES ? f->v[ln + 1] : NULL;
+            const int comb = vu || vd;
             for (int n = a0 - 4; n < a1 + 4; n++) {
-                mre[n] = 2.f * v[n] * c4[n & 3];
-                mim[n] = -2.f * v[n] * s4[n & 3];
+                float c = comb ? comb_chroma(v, vu, vd, n) : v[n];
+                mre[n] = 2.f * c * c4[n & 3];
+                mim[n] = -2.f * c * s4[n & 3];
+                if (comb) { nre[n] = 2.f * v[n] * c4[n & 3]; nim[n] = -2.f * v[n] * s4[n & 3]; }
             }
+            #define LP7(a, n) (((a)[n - 3] + 2 * (a)[n - 2] + 3 * (a)[n - 1] + 4 * (a)[n] + 3 * (a)[n + 1] + 2 * (a)[n + 2] + (a)[n + 3]) * (1.f / 16))
             for (int n = a0; n < a1; n++) {
-                float zr = (mre[n - 3] + 2 * mre[n - 2] + 3 * mre[n - 1] + 4 * mre[n] + 3 * mre[n + 1] + 2 * mre[n + 2] + mre[n + 3]) * (1.f / 16);
-                float zi = (mim[n - 3] + 2 * mim[n - 2] + 3 * mim[n - 1] + 4 * mim[n] + 3 * mim[n + 1] + 2 * mim[n + 2] + mim[n + 3]) * (1.f / 16);
+                float zr = LP7(mre, n), zi = LP7(mim, n);
                 float y = v[n] - (zr * c4[n & 3] - zi * s4[n & 3]);
+                if (comb) {
+                    float y1 = v[n] - (LP7(nre, n) * c4[n & 3] - LP7(nim, n) * s4[n & 3]);
+                    Yb[n] = y1; Yd[n] = y - y1;
+                    if (((n + k) & 7) == 0 && nd < (int)(sizeof dsamp / sizeof dsamp[0])) dsamp[nd++] = fabsf(y - y1);
+                } else {
+                    Yb[n] = y; Yd[n] = 0;
+                }
                 float wr = zr * cr - zi * ci, wi = zr * ci + zi * cr;
-                Y[n] = y;
                 V[n] = wr * kk;
                 U[n] = -wi * kk;
             }
         } else {
-            for (int n = a0; n < a1; n++) { Y[n] = (v[n - 2] + 2 * v[n] + v[n + 2]) * 0.25f; U[n] = V[n] = 0; }
+            for (int n = a0; n < a1; n++) { Yb[n] = (v[n - 2] + 2 * v[n] + v[n + 2]) * 0.25f; Yd[n] = 0; U[n] = V[n] = 0; }
         }
 
         if (C.chroma_avg && havep && col) {
             for (int n = a0; n < a1; n++) {
                 float u = U[n], w = V[n];
-                U[n] = 0.5f * (u + pU[n]); V[n] = 0.5f * (w + pV[n]);
+                Fu[n] = 0.5f * (u + pU[n]); Fv[n] = 0.5f * (w + pV[n]);
                 pU[n] = u; pV[n] = w;
             }
         } else {
-            memcpy(pU + a0, U + a0, sizeof(float) * C.width);
-            memcpy(pV + a0, V + a0, sizeof(float) * C.width);
+            for (int n = a0; n < a1; n++) { Fu[n] = pU[n] = U[n]; Fv[n] = pV[n] = V[n]; }
         }
         havep = col;
+    }
+    if (bn) { st_burst += bsum / bn; st_burst_n += 1; }
 
-        for (int n = a0; n < a1; n++) {
-            float y = Y[n], u = U[n], w = V[n];
-            uint8_t *px = row + (n - a0) * 3;
+    /* Comb detail is kept only where it stands above the noise (coring), or the comb's extra
+       sharpness comes with extra grain: the band it recovers is where FM noise is strongest.
+       Most of a picture is flat, so the median |detail| tracks the noise: sigma ~ median / 0.6745. */
+    float T = 0;
+    if (nd > 200) {
+        qsort(dsamp, nd, sizeof(float), cmpf);
+        T = C.core_k * dsamp[nd / 2] / 0.6745f;
+    }
+    for (int k = 0; k < C.vlines; k++) {
+        uint8_t *row = f->rgb + (size_t)k * W * 3;
+        if (!lok[k]) { memset(row, 0, (size_t)W * 3); continue; }
+        const float *Yb = yb + (size_t)k * W, *Yd = yd + (size_t)k * W, *Fu = fu + (size_t)k * W, *Fv = fv + (size_t)k * W;
+        for (int x = 0; x < W; x++) {
+            float d = Yd[x], ad = fabsf(d);
+            float y = Yb[x] + (ad > T ? (d > 0 ? ad - T : T - ad) : 0), u = Fu[x], w = Fv[x];
+            uint8_t *px = row + x * 3;
             px[0] = clamp8((y + 1.140f * w - blk) * gain);
             px[1] = clamp8((y - 0.395f * u - 0.581f * w - blk) * gain);
             px[2] = clamp8((y + 2.032f * u - blk) * gain);
         }
     }
-    if (bn) { st_burst += bsum / bn; st_burst_n += 1; }
 }
 
 static void *decoder_thr(void *arg)
@@ -1047,6 +1129,8 @@ static volatile double ct_rms = 0, ct_snr = 0, ct_off = 0, ct_clip = 0;
 static volatile int ct_phase = 0;   /* 0 acquire/track, 1 gain scan */
 static volatile double cur_bbf = 0;                      /* HackRF baseband filter, Hz (as set) */
 static volatile int bbf_gen = 0;                         /* bumped by each 'b' toggle */
+static volatile int chan_req = 0;     /* key requests: +-1 channel, +-2 band, 3 rescan */
+static volatile int g_auto_rescan = 0, g_scanning = 0, tune_gen = 0;
 static volatile double g_lvl_rms = 0, g_lvl_clip = 0;    /* fast ADC level, smoothed */
 static volatile double g_burst = 0;                      /* colour burst amplitude, IRE */
 static volatile int g_stats = 1;                         /* nerd stats on screen ('s' toggles) */
@@ -1104,6 +1188,34 @@ typedef struct {
     volatile int running, done;
 } recs_t;
 static recs_t RS[2] = { { "clean", "", { 0 }, 0, 0, 0, 0, 1 }, { "stats", "-stats", { 0 }, 0, 0, 0, 0, 1 } };
+static int rec_nstreams = 0;                /* encoders started and not yet finished (slmx) */
+static volatile double g_fps_out = 0, g_lag = 0;   /* writer: output frame rate, latency (s) */
+
+static void rec_side_close(void)            /* call with slmx held */
+{
+    if (rec_logf) { fclose(rec_logf); rec_logf = NULL; }
+    if (rec_csvf) { fclose(rec_csvf); rec_csvf = NULL; }
+}
+
+/* .log (the log while recording) and .csv (one row per second) next to the video files */
+static void rec_side_open(void)
+{
+    char path[1100];
+    mkdir(g_rec_dir, 0755);
+    pthread_mutex_lock(&slmx);
+    rec_side_close();
+    snprintf(path, sizeof path, "%s.log", rec_base);
+    rec_logf = fopen(path, "w");
+    snprintf(path, sizeof path, "%s.csv", rec_base);
+    rec_csvf = fopen(path, "w");
+    if (rec_logf) setvbuf(rec_logf, NULL, _IOLBF, 0);
+    if (rec_csvf) {
+        setvbuf(rec_csvf, NULL, _IOLBF, 0);
+        fputs("time,unix_time,freq_mhz,channel,offset_khz,locked,fps_out,fields_per_s,snr_db,rms,clip,"
+              "dbm,amp,lna,vga,bb_filter_mhz,burst_ire,lag_ms,ovf,gain_scan\n", rec_csvf);
+    }
+    pthread_mutex_unlock(&slmx);
+}
 
 static int rec_active(void) { return RS[0].running || RS[1].running; }
 
@@ -1140,10 +1252,24 @@ static void rec_set(int on)
         else
             snprintf(rec_base, sizeof rec_base, "%s/fpv-%s", g_rec_dir, ts);
         rec_t0 = mono_now();
+        pthread_mutex_unlock(&recmx);
+        rec_side_open();
+        char cl[96];
+        chan_label(cur_freq, cl, sizeof cl);
+        logmsg("rec  start %s  (%s; amp %d LNA %d VGA %d, bb filter %.0f MHz; comb %s, deinterlace %s)\n",
+               rec_base, cl, cur_amp, cur_lna, cur_vga, cur_bbf / 1e6, C.comb ? "on" : "off",
+               C.weave == 0 ? "adaptive" : C.weave == 1 ? "weave" : "bob");
+        pthread_mutex_lock(&recmx);
     }
+    int was = rec_want;
     rec_want = on;
     pthread_cond_broadcast(&reccv);
     pthread_mutex_unlock(&recmx);
+    if (was && !on) {
+        pthread_mutex_lock(&slmx);
+        if (rec_nstreams == 0) rec_side_close();    /* otherwise the last encoder to finish closes them */
+        pthread_mutex_unlock(&slmx);
+    }
 }
 
 static int enc_works(const char *enc)
@@ -1255,6 +1381,9 @@ static void *rec_thr(void *arg)
             r->head = r->tail = 0; r->drop = 0;
             r->running = 1;
             pthread_mutex_unlock(&recmx);
+            pthread_mutex_lock(&slmx);
+            rec_nstreams++;
+            pthread_mutex_unlock(&slmx);
             logmsg("rec  %s -> %s (%s)\n", r->name, path, enc);
             continue;
         }
@@ -1302,6 +1431,9 @@ static void *rec_thr(void *arg)
             } else
                 logmsg("rec  %s saved %s  (%ld frames, %.1f s%s)\n", r->name, path, nframes,
                         nframes * 1001.0 / 60000, r->drop ? ", some frames dropped: encoder too slow" : "");
+            pthread_mutex_lock(&slmx);
+            if (--rec_nstreams <= 0) { rec_nstreams = 0; if (!rec_want) rec_side_close(); }
+            pthread_mutex_unlock(&slmx);
         }
         if (rec_exit && !r->running) break;
     }
@@ -1422,6 +1554,99 @@ static void draw_rx_osd(uint8_t *img, int W, int H, double fps, double lat, doub
     }
 }
 
+/* Motion-adaptive deinterlacing. Each NTSC field carries every other line; the missing lines of a
+   frame come from the previous field (opposite parity) where the picture is still, which restores
+   full vertical detail (the OSD text stops shimmering), and from an edge-directed interpolation of
+   the current field where it moves (weaving moving parts would comb). Motion is judged from the
+   fields of the same parity two apart, and the threshold follows the picture noise, measured as the
+   median field-to-field difference (most of a frame is still). Only past fields are used: no delay. */
+typedef struct { uint8_t *rgb, *y; int parity; long seq; } dfield_t;
+
+static inline uint8_t luma8(const uint8_t *px) { return (uint8_t)((77 * px[0] + 150 * px[1] + 29 * px[2]) >> 8); }
+
+/* |a - b| averaged over 5 neighbouring pixels (rows of luma), into d */
+static void diff5(const uint8_t *a, const uint8_t *b, int W, float *d)
+{
+    int t[W + 4];
+    t[0] = t[1] = t[W + 2] = t[W + 3] = 0;
+    for (int x = 0; x < W; x++) t[x + 2] = abs((int)a[x] - (int)b[x]);
+    int sm = t[0] + t[1] + t[2] + t[3];
+    for (int x = 0; x < W; x++) {                      /* running sum over x-2 .. x+2 */
+        sm += t[x + 4];
+        int n = 5 - (x < 2 ? 2 - x : 0) - (x + 2 >= W ? x + 3 - W : 0);
+        d[x] = (float)sm / (float)n;
+        sm -= t[x];
+    }
+}
+
+static float deint_noise = 6.f;   /* writer thread only */
+
+static void deinterlace(uint8_t *frame, const dfield_t *c, const dfield_t *p1, const dfield_t *p2,
+                        const dfield_t *p3, int W, int NL)
+{
+    const int H = 2 * NL, p = c->parity;
+    const size_t rowb = (size_t)W * 3;
+    /* history usable only if the fields are consecutive with alternating parity */
+    int ok1 = p1 && p1->seq == c->seq - 1 && p1->parity != p;
+    int ok2 = ok1 && p2 && p2->seq == c->seq - 2 && p2->parity == p;
+    int ok3 = ok2 && p3 && p3->seq == c->seq - 3 && p3->parity != p;
+    /* blend from weave (still) to interpolation (moving) between T0 and T1; tuned on the drone
+       captures: OSD shimmer -33% against line doubling while combing on motion stays below it */
+    const float T0 = fmaxf(4.f, 2.5f * deint_noise), T1 = T0 + fmaxf(8.f, 3.f * deint_noise);
+    float dbuf[2][W], dW[W], samp[4096];
+    float *dA = dbuf[0], *dB = dbuf[1];
+    int ns = 0, last_kb = -1;
+    for (int k = 0; k < NL; k++) memcpy(frame + (size_t)(2 * k + p) * rowb, c->rgb + k * rowb, rowb);
+    for (int r = 1 - p; r < H; r += 2) {
+        uint8_t *out = frame + (size_t)r * rowb;
+        int ka = (r - 1 - p) / 2, kb = (r + 1 - p) / 2, kw = (r - (1 - p)) / 2;   /* field lines */
+        int ha = r - 1 >= 0, hb = r + 1 < H && kb < NL;
+        if (!ha && !hb) { memset(out, 0, rowb); continue; }
+        if (!ha || !hb) { memcpy(out, c->rgb + (size_t)(ha ? ka : kb) * rowb, rowb); continue; }
+        const uint8_t *A = c->rgb + (size_t)ka * rowb, *B = c->rgb + (size_t)kb * rowb;
+        const uint8_t *YA = c->y + (size_t)ka * W, *YB = c->y + (size_t)kb * W;
+        if (ok2) {
+            /* each field line serves as "below" for one missing row and "above" for the next */
+            if (last_kb == ka) { float *t = dA; dA = dB; dB = t; }
+            else diff5(YA, p2->y + (size_t)ka * W, W, dA);
+            diff5(YB, p2->y + (size_t)kb * W, W, dB);
+            last_kb = kb;
+        }
+        if (ok3) diff5(p1->y + (size_t)kw * W, p3->y + (size_t)kw * W, W, dW);
+        for (int x = 0; x < W; x++) {
+            /* edge-directed interpolation: of the three directions through (x, r), the one along
+               which the lines above and below agree best (straight down preferred on ties) */
+            int bd = 0, best = abs((int)YA[x] - (int)YB[x]) - 2;
+            if (x >= 1 && x + 1 < W) {
+                int dl = abs((int)YA[x - 1] - (int)YB[x + 1]), dr = abs((int)YA[x + 1] - (int)YB[x - 1]);
+                if (dl < best) { best = dl; bd = -1; }
+                if (dr < best) { best = dr; bd = 1; }
+            }
+            const uint8_t *a = A + (x + bd) * 3, *b = B + (x - bd) * 3;
+            int ir = (a[0] + b[0] + 1) >> 1, ig = (a[1] + b[1] + 1) >> 1, ib = (a[2] + b[2] + 1) >> 1;
+            float al = 0;
+            if (ok2) {
+                float m = fmaxf(dA[x], dB[x]);
+                if (ok3) m = fmaxf(m, dW[x]);
+                if ((x & 7) == 0 && (r & 3) < 2 && ns < 4096) samp[ns++] = fminf(dA[x], dB[x]);
+                al = m <= T0 ? 1.f : m >= T1 ? 0.f : (T1 - m) / (T1 - T0);
+            }
+            uint8_t *o = out + x * 3;
+            if (al <= 0) { o[0] = (uint8_t)ir; o[1] = (uint8_t)ig; o[2] = (uint8_t)ib; }
+            else {
+                const uint8_t *w = p1->rgb + (size_t)kw * rowb + x * 3;
+                o[0] = (uint8_t)(al * w[0] + (1 - al) * ir + 0.5f);
+                o[1] = (uint8_t)(al * w[1] + (1 - al) * ig + 0.5f);
+                o[2] = (uint8_t)(al * w[2] + (1 - al) * ib + 0.5f);
+            }
+        }
+    }
+    if (ns > 200) {
+        qsort(samp, ns, sizeof(float), cmpf);
+        deint_noise = 0.9f * deint_noise + 0.1f * samp[ns / 2];
+    }
+}
+
 static void *writer_thr(void *arg)
 {
     (void)arg;
@@ -1429,6 +1654,13 @@ static void *writer_thr(void *arg)
     const size_t rowb = (size_t)W * 3;
     uint8_t *frame = calloc((size_t)H * rowb, 1);
     long next = 0, nout = 0, nvid = 0;
+    dfield_t dh[4];                                    /* current + the three before it */
+    for (int i = 0; i < 4; i++) {
+        dh[i].rgb = malloc((size_t)C.vlines * rowb);
+        dh[i].y = malloc((size_t)C.vlines * W);
+        dh[i].seq = -10;
+        dh[i].parity = 0;
+    }
     double last_field = mono_now(), last_status = 0, fps_t0 = mono_now(), fps = 0, lat = 0;
     for (;;) {
         field_t *f = NULL;
@@ -1480,13 +1712,22 @@ static void *writer_thr(void *arg)
         last_field = mono_now();
 
         int p = f->parity ^ C.swap;
-        for (int k = 0; k < C.vlines; k++) {
-            const uint8_t *src = f->rgb + k * rowb;
-            int r = 2 * k + p;
-            memcpy(frame + r * rowb, src, rowb);
-            if (!C.weave && r + 1 < H) memcpy(frame + (r + 1) * rowb, src, rowb);
+        if (C.weave == 0) {
+            dfield_t t = dh[3]; dh[3] = dh[2]; dh[2] = dh[1]; dh[1] = dh[0]; dh[0] = t;
+            memcpy(dh[0].rgb, f->rgb, (size_t)C.vlines * rowb);
+            for (size_t i = 0; i < (size_t)C.vlines * W; i++) dh[0].y[i] = luma8(f->rgb + 3 * i);
+            dh[0].parity = p;
+            dh[0].seq = f->seq;
+            deinterlace(frame, &dh[0], &dh[1], &dh[2], &dh[3], W, C.vlines);
+        } else {
+            for (int k = 0; k < C.vlines; k++) {
+                const uint8_t *src = f->rgb + k * rowb;
+                int r = 2 * k + p;
+                memcpy(frame + r * rowb, src, rowb);
+                if (C.weave == 2 && r + 1 < H) memcpy(frame + (r + 1) * rowb, src, rowb);
+            }
+            if (C.weave == 2 && p == 1) memcpy(frame, f->rgb, rowb);
         }
-        if (!C.weave && p == 1) memcpy(frame, f->rgb, rowb);
         double ftarr = f->tarr;
 
         pthread_mutex_lock(&mx);
@@ -1516,6 +1757,7 @@ static void *writer_thr(void *arg)
         if (ftarr > 0) { double l = now - ftarr; lat = lat > 0 ? lat + 0.1 * (l - lat) : l; }
         nvid++;
         if (now - fps_t0 >= 1.0) { fps = nvid / (now - fps_t0); nvid = 0; fps_t0 = now; }
+        g_fps_out = fps; g_lag = lat;
     }
     free(frame);
     pthread_mutex_lock(&mx);
@@ -1720,7 +1962,7 @@ static void *agc_thr(void *arg)
         /* smoothed level for the on-screen signal meter (~0.3 s) */
         g_lvl_rms = g_lvl_rms > 0 ? g_lvl_rms + 0.3 * (rms - g_lvl_rms) : rms;
         g_lvl_clip = g_lvl_clip + 0.3 * (clip - g_lvl_clip);
-        if (!C.auto_gain) continue;
+        if (!C.auto_gain || g_scanning) continue;
         pthread_mutex_lock(&gmx);
         if (ct_phase) { pthread_mutex_unlock(&gmx); low = 0; continue; }   /* gain scan owns it */
         double dt = 20 * log10(target / fmax(rms, 0.5));
@@ -1848,6 +2090,13 @@ static void *key_thr(void *arg)
             if (!C.quiet) logmsg("baseband filter -> %.0f MHz\n", cur_bbf / 1e6);
         }
         else if (c == 'q' || c == 'Q') g_stop = 1;
+        else if (hdev && (c == '[' || c == ']')) chan_req = c == ']' ? 1 : -1;
+        else if (hdev && (c == '{' || c == '}')) chan_req = c == '}' ? 2 : -2;
+        else if (hdev && (c == 'c' || c == 'C')) chan_req = 3;
+        else if (hdev && (c == 'a' || c == 'A')) {
+            g_auto_rescan = !g_auto_rescan;
+            logmsg("auto-rescan on signal loss %s\n", g_auto_rescan ? "ON" : "off");
+        }
         else if ((c == 'r' || c == 'R') && g_rec_dir) {
             rec_set(!rec_want);
         }
@@ -1862,9 +2111,14 @@ static void *ctl_thr(void *arg)
     double offh[3] = { 0, 0, 0 };
     ms_sleep(500);
     take_est();
+    int tg = tune_gen;
     while (!quit && !g_stop) {
         ms_sleep(1000);
         est_t e = take_est();
+        if (g_scanning || tg != tune_gen) {         /* rescan or channel change: start afresh */
+            tg = tune_gen; offn = 0; unlocked_s = 0;
+            continue;
+        }
         ct_publish(&e);
         {
             static long pf = -1; static double pt = 0;
@@ -1919,13 +2173,16 @@ static void *ctl_thr(void *arg)
         if (C.auto_freq) {
             if (locked) {
                 unlocked_s = 0;
-                /* retune only on clean measurements (clipping and noise corrupt the estimate),
-                   and only when three in a row agree; drift is slow, so the delay costs nothing */
-                if (e.clip < 1e-3 && e.snr > 12) offh[offn++ % 3] = e.off;
+                /* retune only on clean measurements, and only when three in a row agree closely.
+                   Below ~20 dB SNR the estimate is biased by noise and multipath (walks showed it
+                   reading +200 kHz, then -200 kHz back at the bench), and a 200 kHz error costs
+                   nothing against the 4.6 MHz video bandwidth; VTX drift is slow, so waiting for a
+                   strong spell costs nothing either. */
+                if (e.clip < 1e-3 && e.snr > 20) offh[offn++ % 3] = e.off;
                 else offn = 0;
                 double m3[3] = { offh[0], offh[1], offh[2] };
                 qsort(m3, 3, sizeof(double), cmp_double);
-                int agree = offn >= 3 && ((m3[0] > 0) == (m3[2] > 0));
+                int agree = offn >= 3 && ((m3[0] > 0) == (m3[2] > 0)) && m3[2] - m3[0] < 150e3;
                 if (agree && fabs(m3[1]) > C.deadband) {
                     offn = 0;
                     double step = 0.8 * m3[1];
@@ -2377,6 +2634,117 @@ static double scan_channels(void)
     return best_f;
 }
 
+/* band/channel indices of frequency hz (nearest channel within 6 MHz; the band last stepped to
+   wins ties, e.g. 5733 MHz is B1, R3 and H3); 0 if none */
+static int chan_band = -1;
+static int find_chan(double hz, int *bo, int *co)
+{
+    int fb = -1, fc = 0;
+    double bd = 6e6;
+    for (int b = 0; b < NBANDS; b++) {
+        if (!strchr(g_bands, BANDS[b].band)) continue;
+        for (int c = 0; c < 8; c++) {
+            double d = fabs(BANDS[b].f[c] * 1e6 - hz);
+            if (d < bd - 1e3 || (fabs(d - bd) <= 1e3 && b == chan_band)) { bd = d; fb = b; fc = c; }
+        }
+    }
+    if (fb < 0) return 0;
+    *bo = fb; *co = fc;
+    return 1;
+}
+
+/* retune live (channel keys, rescans): the pipeline relocks by itself; the controller starts afresh */
+static void retune(double f)
+{
+    apply_freq(f);
+    tune_gen++;
+}
+
+/* rescan while live: pause the reader, run the startup scan, then resume on the best channel
+   (or where we were, if nothing is found). Returns 1 if video was found. */
+static int rescan_live(void)
+{
+    double was = cur_freq;
+    long ovf = st_ovf;
+    g_scanning = 1;
+    rd_pause = 1;
+    for (int i = 0; i < 100 && !rd_paused && !g_stop; i++) ms_sleep(10);
+    logmsg("rescan  ...\n");
+    double f = scan_channels();
+    char lab[96];
+    if (f > 0) {
+        chan_label(f, lab, sizeof lab);
+        logmsg("rescan  -> %s\n", lab);
+        ui_set(1, "VIDEO FOUND", "locking on", 1.0);
+    } else {
+        f = was;
+        chan_label(f, lab, sizeof lab);
+        logmsg("rescan  no analog video found; back to %s\n", lab);
+        ui_set(1, "NO ANALOG VIDEO FOUND", "staying on the last channel", -1);
+    }
+    pthread_mutex_lock(&uimx);
+    UI.row[0][0] = UI.row[2][0] = 0;
+    snprintf(UI.row[1], sizeof UI.row[1], "%s", lab);
+    UI.col[1] = f != was ? UI_GOOD : UI_WARN;
+    pthread_mutex_unlock(&uimx);
+    retune(f);
+    ms_sleep(700);                                     /* leave the result on screen briefly */
+    ring_flush();
+    discard_bytes((size_t)1536 << 10);
+    st_ovf = ovf;                                      /* the scan idles the ring: not real drops */
+    ui_set(0, NULL, NULL, -1);
+    rd_pause = 0;
+    g_scanning = 0;
+    return f != was || f > 0;
+}
+
+/* channel keys and auto-rescan on signal loss ('a' or --auto-rescan; off by default) */
+static void *chan_thr(void *arg)
+{
+    (void)arg;
+    long pf = st_fields;
+    double lost_t = 0, last_scan = 0;
+    while (!quit && !g_stop) {
+        ms_sleep(100);
+        int rq = chan_req;
+        if (rq) {
+            chan_req = 0;
+            if (rq == 3) { rescan_live(); last_scan = mono_now(); continue; }
+            int b, c;
+            if (!find_chan(cur_freq, &b, &c)) {        /* off the plan: start from the band's first channel */
+                b = 0; c = 0;
+                for (int i = 0; i < NBANDS; i++) if (strchr(g_bands, BANDS[i].band)) { b = i; break; }
+            } else if (rq == 1 || rq == -1) {
+                c = (c + (rq > 0 ? 1 : 7)) % 8;
+            } else {                                   /* next/previous selected band, same channel number */
+                for (int k = 0; k < NBANDS; k++) {
+                    b = (b + (rq > 0 ? 1 : NBANDS - 1)) % NBANDS;
+                    if (strchr(g_bands, BANDS[b].band)) break;
+                }
+            }
+            chan_band = b;
+            char nm[64];
+            chan_names(BANDS[b].f[c], nm, sizeof nm);
+            logmsg("channel  %c%d %d MHz  (%s)\n", BANDS[b].band, c + 1, BANDS[b].f[c], nm);
+            retune(BANDS[b].f[c] * 1e6);
+            lost_t = 0;
+            continue;
+        }
+        /* signal loss: no video fields for 5 s */
+        long f = st_fields;
+        double now = mono_now();
+        if (f != pf) { pf = f; lost_t = 0; continue; }
+        if (lost_t == 0) { lost_t = now; continue; }
+        if (g_auto_rescan && now - lost_t > 5 && now - last_scan > 3) {
+            logmsg("no video for %.0f s -> rescanning\n", now - lost_t);
+            rescan_live();
+            last_scan = mono_now();
+            pf = st_fields;
+        }
+    }
+    return NULL;
+}
+
 static void on_signal(int sig)
 {
     (void)sig;
@@ -2397,6 +2765,7 @@ static void usage(void)
         "                    (with --hackrf MHZ as the fallback if nothing is found)\n"
         "  --bands LETTERS   bands to scan (ABEFRDUOLH)\n"
         "  --scan-only       scan, print the results, exit\n"
+        "  --auto-rescan     rescan when no video has arrived for 5 s ('a' toggles it while running)\n"
         "  --lna N --vga N --amp 0|1   starting gains (32, 30, 1)\n"
         "  --no-auto-freq    don't re-centre the frequency\n"
         "  --no-auto-gain    don't adjust LNA/VGA\n"
@@ -2422,9 +2791,12 @@ static void usage(void)
         "  --black IRE       black level (7.5)   --white IRE white level (100)\n"
         "  --vstart N        first field line shown (20)   --vlines N  lines per field (240)\n"
         "  --hstart N        first sample shown (148)      --width N   samples shown (740)\n"
-        "  --weave           weave fields instead of line-doubling\n"
+        "  --deint M         adaptive (default: full detail where still, interpolated where moving),\n"
+        "                    bob (line doubling), weave (always interleave the last two fields)\n"
         "  --swap-fields     swap field order\n"
         "  --no-chroma-avg   no vertical chroma averaging\n"
+        "  --no-comb         separate colour with the horizontal filter only (no line comb)\n"
+        "  --comb-core K     keep comb-recovered detail above K x the noise (2; 0 = all, sharper but grainier)\n"
         "  --snap FILE --snap-frame N   save output frame N as PPM\n"
         "  --null            don't write video to stdout\n"
         "  --quiet           no stats\n"
@@ -2445,7 +2817,7 @@ int main(int argc, char **argv)
         { "rms-target", 1, 0, 37 }, { "scan", 0, 0, 38 }, { "bands", 1, 0, 39 }, { "scan-only", 0, 0, 40 },
         { "dump-dir", 1, 0, 41 }, { "rec-dir", 1, 0, 42 }, { "record", 0, 0, 43 },
         { "rec-codec", 1, 0, 44 }, { "rec-osd", 0, 0, 45 }, { "rec-mode", 1, 0, 46 },
-        { "bb-filter", 1, 0, 48 }, { 0, 0, 0, 0 } };
+        { "bb-filter", 1, 0, 48 }, { "no-comb", 0, 0, 49 }, { "comb-core", 1, 0, 50 }, { "deint", 1, 0, 51 }, { "auto-rescan", 0, 0, 52 }, { 0, 0, 0, 0 } };
     int do_scan = 0, scan_only = 0;
     int o;
     while ((o = getopt_long(argc, argv, "h", lo, NULL)) != -1) {
@@ -2489,6 +2861,15 @@ int main(int argc, char **argv)
         case 44: g_rec_codec = optarg; break;
         case 45: g_rec_mode = REC_STATS; break;
         case 48: C.bbf = atof(optarg) * 1e6; break;
+        case 49: C.comb = 0; break;
+        case 52: g_auto_rescan = 1; break;
+        case 51:
+            if (!strcmp(optarg, "adaptive")) C.weave = 0;
+            else if (!strcmp(optarg, "weave")) C.weave = 1;
+            else if (!strcmp(optarg, "bob")) C.weave = 2;
+            else { logmsg("--deint adaptive|bob|weave\n"); return 1; }
+            break;
+        case 50: C.core_k = (float)atof(optarg); break;
         case 46:
             if (!strcmp(optarg, "clean") || !strcmp(optarg, "raw")) g_rec_mode = REC_CLEAN;
             else if (!strcmp(optarg, "stats")) g_rec_mode = REC_STATS;
@@ -2598,14 +2979,15 @@ int main(int argc, char **argv)
         }
         pthread_create(&kt2, NULL, key_thr, NULL);
         if (!C.quiet)
-            logmsg("keys here: s = stats on/off, b = filter 15/20 MHz, %sq = quit%s\n",
-                    g_rec_dir ? "r = record on/off, " : "",
+            logmsg("keys here: [ ] channel, { } band, c rescan, a auto-rescan (%s), s stats, b filter 15/20 MHz, %sq quit%s\n",
+                    g_auto_rescan ? "on" : "off", g_rec_dir ? "r record, " : "",
                     dbuf ? ", d or Enter = save the last 2 s of raw signal" : "");
     }
     if (rec_want && !g_rec_dir) g_rec_dir = ".";
     if (g_rec_dir && !scan_only) rec_init();
     if (hdev && (C.auto_freq || C.auto_gain || dbuf)) pthread_create(&ct, NULL, ctl_thr, NULL);
     if (hdev) { pthread_t at; pthread_create(&at, NULL, agc_thr, NULL); }   /* level meter + AGC */
+    if (hdev) { pthread_t cht; pthread_create(&cht, NULL, chan_thr, NULL); }   /* channel keys, auto-rescan */
     pthread_create(&rd, NULL, reader_thr, NULL);
 
     struct timespec t0;
@@ -2642,6 +3024,20 @@ int main(int argc, char **argv)
                         sy_locked ? "LOCK" : "hunt", sy_pol, sy_L, sy_blank - sy_tip, bu,
                         (long)st_relock, (long)st_rwait);
         }
+        pthread_mutex_lock(&slmx);
+        if (rec_csvf) {
+            char ts[24], lab[96];
+            double wall = wall_now();
+            fmt_clock(wall, ts, sizeof ts);
+            chan_label(cur_freq, lab, sizeof lab);
+            char *sp = strchr(lab, ' ');
+            if (sp) *sp = 0;
+            fprintf(rec_csvf, "%s,%.2f,%.3f,%s,%.0f,%d,%.1f,%.1f,%.1f,%.1f,%.2e,%.0f,%d,%d,%d,%.0f,%.1f,%.0f,%ld,%d\n",
+                    ts, wall, cur_freq / 1e6, strstr(lab, "MHz") ? "" : lab, ct_off / 1e3, sy_locked,
+                    g_fps_out, (f - pf) / dt, ct_snr, g_lvl_rms, g_lvl_clip, hdev ? rssi_dbm() : 0.0,
+                    cur_amp, cur_lna, cur_vga, cur_bbf / 1e6, g_burst, g_lag * 1e3, (long)st_ovf, ct_phase);
+        }
+        pthread_mutex_unlock(&slmx);
         pb = b; pf = f;
     }
 
@@ -2657,6 +3053,9 @@ int main(int argc, char **argv)
     }
     (void)rd; (void)sy; (void)wr; (void)ct;
     rec_shutdown();                               /* let ffmpeg finish the file */
+    pthread_mutex_lock(&slmx);
+    rec_side_close();
+    pthread_mutex_unlock(&slmx);
     /* all output is written once the writer is done; remaining threads end with the process.
        _exit, not return: exit() would wait on stdio locks other threads may hold. */
     tty_restore();

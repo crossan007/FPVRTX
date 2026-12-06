@@ -35,13 +35,15 @@ Pipeline: `rx_cb` → ring buffer → `reader_thr` → `worker_thr`/`demod` ×4 
 | `rx_cb` | libhackrf callback: copies into the 64 MB ring; feeds the fast level meter (`fa_*`) and the arrival-time log (`tq`, used for the `lag` stat) |
 | `demod` | DC removal, FM discriminator, video FIR, per 2^18-sample block |
 | `sync_thr` | h-sync tracker (both edges; outliers move the timing only when 4 agree; loop gain falls with timing noise), IRE levels, line resampling to 910 samples/line, vsync flywheel (accepts vsync only near line 255+ unless lock is lost) |
-| `decode_field` | NTSC colour from per-line burst phase, chroma low-pass/subtraction, colour killer |
-| `writer_thr` | bob/weave, OSD (`draw_rx_osd`: top-left channel/bars/dBm, top-right clock = the field's USB arrival time on the wall clock, bottom green stats row; `draw_rec_ind`), scan/no-signal screens (`render_status`), recorder feed |
+| `decode_field` | NTSC colour from per-line burst phase; adaptive line comb (`comb_chroma`, weights by brightness match of the lines above/below, `COMB_T` 24 IRE); two passes so the comb's recovered luma detail is cored against this field's own noise (median, deterministic: no shared state between the decoder threads); chroma low-pass/subtraction, colour killer |
+| `writer_thr` | `deinterlace` (motion-adaptive: weave where still, edge-directed interpolation where moving; threshold from the noise, past fields only), OSD (`draw_rx_osd`: top-left channel/bars/dBm, top-right clock = the field's USB arrival time on the wall clock, bottom green stats row; `draw_rec_ind`), scan/no-signal screens (`render_status`), recorder feed |
 | `agc_thr` | 10 Hz on the ADC-side meter: deadband rms 10–115, cut on clipping, one-step raise near the floor up to a gain ceiling (`gmax`), amp off when out of cut range; also smooths the meter for the OSD |
 | `ctl_thr` | 1 Hz: frequency centring (median of 3 clean readings), one-off LNA `gain_scan` (abandoned and retried, up to 4 tries, if the level is unsteady), auto raw-IQ dumps (`-weak`: SNR collapse while sync is still found, up to 3; `-synclost`: sync lost or <50 fields/s for 2 s while SNR > 18 dB, up to 2, 30 s apart; each with a `.txt` of receiver state), per-setting SNR averages for the `b` filter A/B |
 | `scan_channels` | startup survey (16 MHz windows, `ring_flush` on every retune), `video_check` of candidates; channels within 12 MHz of a stronger one count as the same transmitter; the winner is chosen by power |
 | `rec_thr` ×2 | `RS[0]` clean, `RS[1]` stats; queue → ffmpeg child (own process group, fragmented MP4); encoder picked once by `rec_pick_encoder` |
-| `key_thr` | raw tty keys via `read(2)` (r/s/b/d/q; `b` toggles the baseband filter 15/20 MHz via `apply_bbf`) |
+| `key_thr` | raw tty keys via `read(2)`: r/s/b/d/q, and `[ ] { } c a` posted to `chan_thr` |
+| `chan_thr` | channel/band stepping (`find_chan`, `retune` bumps `tune_gen` so `ctl_thr` starts afresh); `rescan_live`: pauses the reader (`rd_pause`), runs `scan_channels`, resumes; auto-rescan after 5 s without fields when `g_auto_rescan` (default off) |
+| recording side files | `rec_side_open`/`close`: `<base>.log` gets every `logmsg` line while recording, `<base>.csv` a row per second from main's status loop; closed when the last encoder finishes |
 | `dump_thr` | writes the rolling 2 s raw-IQ buffer (`dbuf`) |
 
 ## Things that bit us (keep them fixed)
@@ -52,6 +54,8 @@ Pipeline: `rx_cb` → ring buffer → `reader_thr` → `worker_thr`/`demod` ×4 
 - **Flush the ring after every retune.** When the reader isn't running (during the scan), the ring keeps filling with samples from the old frequency.
 - **Don't snap h-sync timing to a single noisy measurement.** That caused the "alternating lines shifted left/right" artifact on weak signals. The weak-signal tests cover it.
 - **Don't choose scan winners by SNR.** An off-channel neighbour 8 MHz away can read higher.
+- **Frequency tracking acts only on strong, consistent readings** (SNR > 20 dB, 3 readings within 150 kHz). At weaker signal the offset estimate is biased by noise and multipath and made it wander ±300 kHz on walks.
+- **Picture filters were tuned against measurements, not by eye** (false colour on white OSD text, edge energy, grain; OSD shimmer and interline combing): see the comments at `COMB_T` and in `deinterlace`. Re-measure on drone-good and a weak dump before changing them.
 - **The gain scan must not compare settings across a fade.** With the drone moving, the level swings 10–20 dB between measurements, so the SNR follows the fade, not the setting. `try_gain` marks a result `steady` only if the level held within 6 dB and sat within 6 dB of target.
 - **The AGC must not chase fades** beyond the gain ceiling. Above it, the receiver's own noise dominates and extra gain only clips when the signal returns.
 - **ffplay needs `-autoexit`,** or quitting fpvrx leaves the window and fpv.sh hanging.

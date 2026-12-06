@@ -185,9 +185,14 @@ def check_recording(name, iq, tmp):
     d = os.path.join(tmp, "rec")
     nf = len(fields(iq)) + 2
     p = run(iq, "--null", "--record", "--rec-mode", "both", "--rec-dir", d, env={"FPVRX_OSD": "1"})
-    files = sorted(os.listdir(d)) if os.path.isdir(d) else []
-    if len(files) != 2:
-        return report(name, "FAIL", f"expected 2 files, got {files}; {p.stderr.decode(errors='replace')[-200:]}")
+    allf = sorted(os.listdir(d)) if os.path.isdir(d) else []
+    files = [f for f in allf if f.endswith(".mp4")]
+    side = sorted(os.path.splitext(f)[1] for f in allf if not f.endswith(".mp4"))
+    if len(files) != 2 or side != [".csv", ".log"]:
+        return report(name, "FAIL", f"expected 2 .mp4 + .csv + .log, got {allf}; {p.stderr.decode(errors='replace')[-200:]}")
+    logf = [f for f in allf if f.endswith(".log")][0]
+    if "saved" not in open(os.path.join(d, logf)).read():
+        return report(name, "FAIL", f"{logf} doesn't hold the recording's log")
     info = []
     for fn in files:
         q = subprocess.run(["ffprobe", "-v", "error", "-count_frames", "-show_entries",
@@ -198,7 +203,7 @@ def check_recording(name, iq, tmp):
     ok = all("4:3" in q and "60000/1001" in q for _, q in info) and frames[0] == frames[1] and frames[0] >= nf - 4
     stats = [fn for fn, _ in info if fn.endswith("-stats.mp4")]
     ok = ok and len(stats) == 1
-    check(name, ok, f"clean + stats files, {frames} frames (expected ~{nf}), 4:3, 59.94 fps: "
+    check(name, ok, f"clean + stats + .log/.csv, {frames} frames (expected ~{nf}), 4:3, 59.94 fps: "
                     f"{', '.join(q.split(',')[0] for _, q in info)}")
 
 

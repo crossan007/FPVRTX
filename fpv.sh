@@ -11,6 +11,7 @@
 # env: LNA (0-40, step 8)  VGA (0-62, step 2)  AMP (0/1)  -- starting gains
 #      FIXED=1  disable auto frequency and gain
 #      BBF (HackRF baseband filter in MHz, e.g. 15; default 20 at 20 MS/s)
+#      RESCAN=1  rescan the channels when no video has arrived for 5 s (or press a)
 #      VLINES (lines per field, 240)  WIDTH (samples per line shown, 740)
 #      SCALE (window height in px, 720)
 #      DUMPS (where raw-IQ snapshots go, ./dumps; ~84 MB each)
@@ -18,7 +19,8 @@
 #      RECS (where recordings go, ./recordings)   REC_CODEC auto|hevc|h264|x265|x264
 #      REC_MODE both (default: a clean and a stats file) | clean (camera + Betaflight OSD) | stats (with the receiver overlays)
 #
-# keys in this terminal: r record on/off, s stats on/off, b baseband filter 15/20 MHz (A/B), d save raw IQ, q quit
+# keys in this terminal: [ ] channel, { } band, c rescan, a auto-rescan on/off, r record on/off,
+#                        s stats on/off, b baseband filter 15/20 MHz (A/B), d save raw IQ, q quit
 set -euo pipefail
 
 ARG=${1:-scan}
@@ -37,6 +39,7 @@ RECS=${RECS:-$DIR/recordings}
 RECOPT=(--rec-dir "$RECS" --rec-codec "${REC_CODEC:-auto}" --rec-mode "${REC_MODE:-both}")
 [[ "${REC:-0}" == 1 ]] && RECOPT+=(--record)
 [[ -n "${BBF:-}" ]] && RECOPT+=(--bb-filter "$BBF")
+[[ "${RESCAN:-0}" == 1 ]] && RECOPT+=(--auto-rescan)
 [[ -x "$FPVRX" ]] || { echo "build first: make" >&2; exit 1; }
 
 if [[ "$ARG" == scan ]]; then
