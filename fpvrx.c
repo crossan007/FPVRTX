@@ -27,6 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -995,6 +996,7 @@ static void render_status(uint8_t *img, int W, int H, const ui_t *u)
 }
 
 static double cur_freq;                                  /* defined with the auto-tuner */
+static void ms_sleep(int ms);
 static void chan_label(double hz, char *out, size_t n);  /* defined with the band plan */
 static int cur_lna, cur_vga, cur_amp;
 static volatile double ct_rms = 0, ct_snr = 0, ct_off = 0, ct_clip = 0;
@@ -1031,6 +1033,230 @@ static void draw_bars(uint8_t *img, int W, int H, int x, int y, int h, int n)
     }
 }
 
+/* ---------- recording: H.265 / H.264 through ffmpeg ----------
+   Frames go through a queue to a recorder thread that feeds ffmpeg, so a slow encoder drops
+   recorded frames instead of stalling the live view. Only video frames are recorded (59.94 fps
+   CFR); while there's no signal nothing is written, so gaps are cut out of the file. */
+#define RECQ 32
+static const char *g_rec_dir = NULL, *g_rec_codec = "auto";
+static int g_rec_osd = 0;
+static volatile int rec_want = 0, rec_running = 0, rec_exit = 0, rec_done = 1;
+static volatile double rec_t0 = 0;
+static uint8_t *recq[RECQ];
+static long rec_head = 0, rec_tail = 0, rec_drop = 0;
+static size_t rec_fsz = 0;
+static pthread_mutex_t recmx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t reccv = PTHREAD_COND_INITIALIZER;
+
+/* queue a frame; live: drop if the encoder is behind; from a file: wait for it */
+static void rec_push(const uint8_t *frame, int may_block)
+{
+    if (!rec_running) return;
+    pthread_mutex_lock(&recmx);
+    while (may_block && rec_running && rec_head - rec_tail >= RECQ) pthread_cond_wait(&reccv, &recmx);
+    if (rec_running && rec_head - rec_tail < RECQ) {
+        memcpy(recq[rec_head % RECQ], frame, rec_fsz);
+        rec_head++;
+        pthread_cond_broadcast(&reccv);
+    } else if (rec_running) {
+        rec_drop++;
+    }
+    pthread_mutex_unlock(&recmx);
+}
+
+static int enc_works(const char *enc)
+{
+    char cmd[256];
+    snprintf(cmd, sizeof cmd, "ffmpeg -hide_banner -loglevel quiet -f lavfi -i color=c=black:s=256x256:d=0.2 "
+             "-c:v %s -f null - </dev/null >/dev/null 2>&1", enc);
+    return system(cmd) == 0;
+}
+
+/* pick the first encoder that works, in order of preference for the requested codec */
+static const char *rec_pick_encoder(const char **args)
+{
+    static const char *auto_l[] = { "hevc_nvenc", "h264_nvenc", "libx264", NULL };
+    static const char *hevc_l[] = { "hevc_nvenc", "libx265", NULL };
+    static const char *h264_l[] = { "h264_nvenc", "libx264", NULL };
+    static const char *x265_l[] = { "libx265", NULL };
+    static const char *x264_l[] = { "libx264", NULL };
+    const char **l = auto_l;
+    if (!strcmp(g_rec_codec, "hevc") || !strcmp(g_rec_codec, "h265")) l = hevc_l;
+    else if (!strcmp(g_rec_codec, "h264")) l = h264_l;
+    else if (!strcmp(g_rec_codec, "x265")) l = x265_l;
+    else if (!strcmp(g_rec_codec, "x264")) l = x264_l;
+    for (; *l; l++) {
+        if (!enc_works(*l)) {
+            if (!C.quiet) fprintf(stderr, "fpvrx: rec  encoder %s unavailable\n", *l);
+            continue;
+        }
+        if (!strcmp(*l, "hevc_nvenc")) *args = "-c:v hevc_nvenc -preset p5 -tune hq -rc vbr -cq 24 -b:v 0 -tag:v hvc1";
+        else if (!strcmp(*l, "h264_nvenc")) *args = "-c:v h264_nvenc -preset p5 -tune hq -rc vbr -cq 21 -b:v 0";
+        else if (!strcmp(*l, "libx265")) *args = "-c:v libx265 -preset ultrafast -crf 24 -tag:v hvc1 -x265-params log-level=error";
+        else *args = "-c:v libx264 -preset veryfast -crf 20";
+        return *l;
+    }
+    return NULL;
+}
+
+/* single-quote for /bin/sh */
+static void shq(char *out, size_t n, const char *in)
+{
+    size_t k = 0;
+    if (k < n - 1) out[k++] = '\'';
+    for (; *in && k + 5 < n; in++) {
+        if (*in == '\'') { memcpy(out + k, "'\\''", 4); k += 4; }
+        else out[k++] = *in;
+    }
+    if (k < n - 1) out[k++] = '\'';
+    out[k] = 0;
+}
+
+static void *rec_thr(void *arg)
+{
+    (void)arg;
+    const int W = C.width, H = 2 * C.vlines;
+    const char *enc = NULL, *eargs = NULL;
+    int fd = -1, picked = 0;
+    pid_t pid = -1;
+    char path[1024] = "";
+    long nframes = 0;
+    for (;;) {
+        pthread_mutex_lock(&recmx);
+        while (rec_head == rec_tail && (rec_want && !rec_exit) == rec_running && !(rec_exit && !rec_running)) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += 200000000;
+            if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+            pthread_cond_timedwait(&reccv, &recmx, &ts);
+        }
+        int want = rec_want && !rec_exit;
+        pthread_mutex_unlock(&recmx);
+
+        if (want && !rec_running) {
+            /* start: choose the encoder once, then launch ffmpeg reading raw frames from a pipe */
+            if (!picked) { enc = rec_pick_encoder(&eargs); picked = 1; }
+            if (!enc) { fprintf(stderr, "fpvrx: rec  no working H.265/H.264 encoder found; not recording\n"); rec_want = 0; continue; }
+            if (mkdir(g_rec_dir, 0755) && errno != EEXIST)
+                fprintf(stderr, "fpvrx: rec  can't create %s: %s\n", g_rec_dir, strerror(errno));
+            char ts[32], lab[96], q[1200], cmd[2600];
+            time_t now = time(NULL);
+            strftime(ts, sizeof ts, "%Y%m%d-%H%M%S", localtime(&now));
+            chan_label(cur_freq, lab, sizeof lab);
+            char *sp = strchr(lab, ' ');
+            if (sp) *sp = 0;                                   /* "R8" from "R8  5917.2 MHz" */
+            if (cur_freq > 0)
+                snprintf(path, sizeof path, "%s/fpv-%s-%s-%.0fMHz.mp4", g_rec_dir, ts,
+                         strstr(lab, "MHz") || !lab[0] ? "ch" : lab, cur_freq / 1e6);
+            else
+                snprintf(path, sizeof path, "%s/fpv-%s.mp4", g_rec_dir, ts);
+            shq(q, sizeof q, path);
+            /* NTSC colourimetry (BT.601 / SMPTE 170M), 4:3 display aspect, fragmented MP4 so a
+               file cut short (crash, power) still plays */
+            snprintf(cmd, sizeof cmd,
+                     "exec ffmpeg -hide_banner -loglevel error -nostats -f rawvideo -pixel_format rgb24 "
+                     "-video_size %dx%d -framerate 60000/1001 -i pipe:0 "
+                     "-vf scale=out_color_matrix=bt601:out_range=tv,format=yuv420p,setsar=%d/%d "
+                     "-colorspace smpte170m -color_primaries smpte170m -color_trc smpte170m "
+                     "%s -movflags +frag_keyframe+empty_moov+default_base_moof -y %s",
+                     W, H, 4 * H, 3 * W, eargs, q);
+            int pfd[2];
+            if (pipe(pfd)) { fprintf(stderr, "fpvrx: rec  pipe: %s\n", strerror(errno)); rec_want = 0; continue; }
+            pid = fork();
+            if (pid == 0) {
+                setpgid(0, 0);                 /* own process group: Ctrl-C must not cut the file short */
+                dup2(pfd[0], 0);
+                for (int k = 3; k < 1024; k++) close(k);
+                execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+                _exit(127);
+            }
+            close(pfd[0]);
+            if (pid < 0) { close(pfd[1]); fprintf(stderr, "fpvrx: rec  fork: %s\n", strerror(errno)); rec_want = 0; continue; }
+            fd = pfd[1];
+            nframes = 0;
+            pthread_mutex_lock(&recmx);
+            rec_head = rec_tail = 0; rec_drop = 0;
+            rec_running = 1;
+            rec_t0 = mono_now();
+            pthread_mutex_unlock(&recmx);
+            fprintf(stderr, "fpvrx: rec  recording to %s (%s)\n", path, enc);
+            continue;
+        }
+
+        /* feed queued frames */
+        while (rec_running || rec_head != rec_tail) {
+            pthread_mutex_lock(&recmx);
+            int have = rec_head != rec_tail;
+            uint8_t *b = have ? recq[rec_tail % RECQ] : NULL;
+            pthread_mutex_unlock(&recmx);
+            if (!have) break;
+            int ok = fd >= 0 && write_full(fd, b, rec_fsz);
+            pthread_mutex_lock(&recmx);
+            rec_tail++;
+            pthread_cond_broadcast(&reccv);
+            pthread_mutex_unlock(&recmx);
+            if (ok) nframes++;
+            else if (rec_running) {
+                fprintf(stderr, "fpvrx: rec  encoder stopped unexpectedly; recording ended\n");
+                rec_want = 0;
+                break;
+            }
+        }
+
+        if ((!want || !rec_want) && rec_running) {
+            /* stop: no more frames, drain the queue, close the pipe, let ffmpeg finish the file */
+            pthread_mutex_lock(&recmx);
+            rec_running = 0;
+            pthread_cond_broadcast(&reccv);
+            pthread_mutex_unlock(&recmx);
+            while (rec_head != rec_tail) {
+                if (fd >= 0 && !write_full(fd, recq[rec_tail % RECQ], rec_fsz)) { close(fd); fd = -1; }
+                else nframes++;
+                rec_tail++;
+            }
+            if (fd >= 0) close(fd);
+            fd = -1;
+            int st = 0, waited = 0;
+            while (pid > 0 && waitpid(pid, &st, WNOHANG) == 0 && waited < 100) { ms_sleep(50); waited++; }
+            if (waited >= 100) { kill(pid, SIGTERM); waitpid(pid, &st, 0); }
+            pid = -1;
+            if (nframes == 0) {
+                unlink(path);                           /* no video came in: don't leave an empty file */
+                fprintf(stderr, "fpvrx: rec  stopped: no video was received, nothing saved\n");
+            } else
+                fprintf(stderr, "fpvrx: rec  saved %s  (%ld frames, %.1f s%s)\n", path, nframes, nframes * 1001.0 / 60000,
+                        rec_drop ? ", some frames dropped: encoder too slow" : "");
+        }
+        if (rec_exit && !rec_running) break;
+    }
+    rec_done = 1;
+    return NULL;
+}
+
+static void rec_shutdown(void)
+{
+    if (rec_done) return;
+    pthread_mutex_lock(&recmx);
+    rec_exit = 1;
+    pthread_cond_broadcast(&reccv);
+    pthread_mutex_unlock(&recmx);
+    for (int i = 0; i < 120 && !rec_done; i++) ms_sleep(50);   /* up to 6 s for the encoder to finish */
+}
+
+static void rec_init(void)
+{
+    rec_fsz = (size_t)C.width * 2 * C.vlines * 3;
+    for (int i = 0; i < RECQ; i++) {
+        recq[i] = malloc(rec_fsz);
+        if (!recq[i]) { fprintf(stderr, "fpvrx: rec  out of memory\n"); return; }
+    }
+    rec_done = 0;
+    pthread_t t;
+    pthread_create(&t, NULL, rec_thr, NULL);
+    /* recording from the start: wait for the encoder, so the first frames aren't lost */
+    for (int i = 0; i < 200 && rec_want && !rec_running; i++) ms_sleep(50);
+}
+
 /* top-left: channel + signal bars + level.  Bottom: one full-width row of receiver stats. */
 static void draw_rx_osd(uint8_t *img, int W, int H, double fps, double lat)
 {
@@ -1039,10 +1265,25 @@ static void draw_rx_osd(uint8_t *img, int W, int H, double fps, double lat)
     double dbm = rssi_dbm();
     snprintf(lvl, sizeof lvl, "%.0f dBm", dbm);
     int bx = 14 + text_w(lab, &FS) + 12, bw = 5 * 6, lw = text_w(lvl, &FT);
-    fill_rect(img, W, H, 6, 6, bx + bw + 10 + lw + 2, FS.h + 10, 0, 0, 0, 150);
+    char rl[32] = "";
+    int rw = 0;
+    if (rec_running) {
+        int sec = (int)(mono_now() - rec_t0);
+        snprintf(rl, sizeof rl, "REC %d:%02d", sec / 60, sec % 60);
+        rw = 12 + 14 + text_w(rl, &FT);
+    }
+    fill_rect(img, W, H, 6, 6, bx + bw + 10 + lw + 2 + rw, FS.h + 10, 0, 0, 0, 150);
     draw_text(img, W, H, 14, 11, lab, &FS, 255, 255, 255);
     draw_bars(img, W, H, bx, 12, FS.h - 4, rssi_bars(dbm));
     draw_text(img, W, H, bx + bw + 10, 11 + (FS.h - FT.h) / 2, lvl, &FT, 200, 205, 215);
+    if (rec_running) {
+        int cx = bx + bw + 10 + lw + 12 + 5, cy = 6 + (FS.h + 10) / 2;
+        int blink = ((long)(mono_now() * 2)) & 1;      /* dot blinks once a second */
+        for (int y = -5; y <= 5; y++)
+            for (int x = -6; x <= 6; x++)               /* circle, pre-stretched like the font */
+                if (x * x * 0.75 + y * y <= 25 && !blink) fill_rect(img, W, H, cx + x, cy + y, 1, 1, 240, 40, 40, 255);
+        draw_text(img, W, H, cx + 10, 11 + (FS.h - FT.h) / 2, rl, &FT, 240, 90, 90);
+    }
 
     if (!g_stats) return;
     enum { NG = 8 };
@@ -1147,7 +1388,9 @@ static void *writer_thr(void *arg)
         pthread_mutex_unlock(&mx);
         next++;
 
+        if (!g_rec_osd) rec_push(frame, !hdev);       /* clean picture (Betaflight OSD only) */
         if (hdev || getenv("FPVRX_OSD")) draw_rx_osd(frame, W, H, fps, lat);   /* FPVRX_OSD: layout check on files */
+        if (g_rec_osd) rec_push(frame, !hdev);
 
         if (C.snap && nout == C.snap_frame) write_ppm(C.snap, frame, W, H);
         if (!C.nulout && !write_full(1, frame, (size_t)H * rowb)) {
@@ -1450,6 +1693,12 @@ static void *key_thr(void *arg)
         if (c == 'd' || c == 'D' || c == '\n' || c == '\r') { if (dbuf) dump_req = 1; }
         else if (c == 's' || c == 'S') g_stats = !g_stats;
         else if (c == 'q' || c == 'Q') g_stop = 1;
+        else if ((c == 'r' || c == 'R') && g_rec_dir) {
+            pthread_mutex_lock(&recmx);
+            rec_want = !rec_want;
+            pthread_cond_broadcast(&reccv);
+            pthread_mutex_unlock(&recmx);
+        }
     }
     return NULL;
 }
@@ -1966,6 +2215,10 @@ static void usage(void)
         "  --rms-target X    IQ level the gain scan aims for, of 127 (40)\n"
         "  --dump-dir DIR    keep the last 2 s of raw IQ; save it to DIR when Enter is pressed\n"
         "                    or when the picture quality collapses\n"
+        "  --rec-dir DIR     where recordings go; 'r' in the terminal starts/stops recording\n"
+        "  --record          start recording right away (to --rec-dir, default .)\n"
+        "  --rec-codec C     auto (GPU H.265, GPU H.264, CPU H.264), hevc, h264, x265, x264\n"
+        "  --rec-osd         burn the receiver overlays (channel, signal, stats) into recordings\n"
         "  --fs HZ           input sample rate (20e6)\n"
         "  --bw HZ           video low-pass cutoff (4.6e6)\n"
         "  --taps N          video FIR taps, odd, <=127 (49)\n"
@@ -1998,7 +2251,8 @@ int main(int argc, char **argv)
         { "hackrf", 1, 0, 30 }, { "lna", 1, 0, 31 }, { "vga", 1, 0, 32 }, { "amp", 1, 0, 33 },
         { "no-auto-freq", 0, 0, 34 }, { "no-auto-gain", 0, 0, 35 }, { "center-ire", 1, 0, 36 },
         { "rms-target", 1, 0, 37 }, { "scan", 0, 0, 38 }, { "bands", 1, 0, 39 }, { "scan-only", 0, 0, 40 },
-        { "dump-dir", 1, 0, 41 }, { 0, 0, 0, 0 } };
+        { "dump-dir", 1, 0, 41 }, { "rec-dir", 1, 0, 42 }, { "record", 0, 0, 43 },
+        { "rec-codec", 1, 0, 44 }, { "rec-osd", 0, 0, 45 }, { 0, 0, 0, 0 } };
     int do_scan = 0, scan_only = 0;
     int o;
     while ((o = getopt_long(argc, argv, "h", lo, NULL)) != -1) {
@@ -2037,6 +2291,10 @@ int main(int argc, char **argv)
         case 39: g_bands = optarg; break;
         case 40: do_scan = scan_only = 1; break;
         case 41: g_dump_dir = optarg; break;
+        case 42: g_rec_dir = optarg; break;
+        case 43: rec_want = 1; break;
+        case 44: g_rec_codec = optarg; break;
+        case 45: g_rec_osd = 1; break;
         default: usage(); return o == 'h' ? 0 : 1;
         }
     }
@@ -2140,9 +2398,12 @@ int main(int argc, char **argv)
         }
         pthread_create(&kt2, NULL, key_thr, NULL);
         if (!C.quiet)
-            fprintf(stderr, "fpvrx: keys here: s = stats on/off, q = quit%s\n",
+            fprintf(stderr, "fpvrx: keys here: s = stats on/off, %sq = quit%s\n",
+                    g_rec_dir ? "r = record on/off, " : "",
                     dbuf ? ", d or Enter = save the last 2 s of raw signal" : "");
     }
+    if (rec_want && !g_rec_dir) g_rec_dir = ".";
+    if (g_rec_dir && !scan_only) rec_init();
     if (hdev && (C.auto_freq || C.auto_gain || dbuf)) pthread_create(&ct, NULL, ctl_thr, NULL);
     if (hdev) { pthread_t at; pthread_create(&at, NULL, agc_thr, NULL); }   /* level meter + AGC */
     pthread_create(&rd, NULL, reader_thr, NULL);
@@ -2195,6 +2456,7 @@ int main(int argc, char **argv)
         if (!C.quiet) fprintf(stderr, "fpvrx: HackRF closed (last: %.3f MHz, LNA %d, VGA %d)\n", cur_freq / 1e6, cur_lna, cur_vga);
     }
     (void)rd; (void)sy; (void)wr; (void)ct;
+    rec_shutdown();                               /* let ffmpeg finish the file */
     /* all output is written once the writer is done; remaining threads end with the process.
        _exit, not return: exit() would wait on stdio locks other threads may hold. */
     tty_restore();
