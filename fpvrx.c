@@ -1191,8 +1191,8 @@ static void gain_scan(void)
 }
 
 /* Fast AGC, 10 Hz, on the ADC-side level meter. FM ignores amplitude, so the gain only has to
-   keep the signal clear of clipping and of the 8-bit ADC floor: a wide deadband (rms 10..75 of
-   127) where nothing moves, an immediate cut on clipping, and a single jump back up to the
+   keep the signal clear of clipping and of the 8-bit ADC floor: a wide deadband (rms 10..115 of
+   127, unless clipping) where nothing moves, an immediate cut on clipping, and a single jump back up to the
    target once the level has sat near the floor for 0.2 s (a VTX dropping 25 dB must not leave
    the picture starved for seconds). The pipeline delay does not matter: the meter is at the ADC. */
 static pthread_mutex_t gmx = PTHREAD_MUTEX_INITIALIZER;   /* who may touch the gains */
@@ -1212,7 +1212,11 @@ static void *agc_thr(void *arg)
 {
     (void)arg;
     const double target = 35;
-    int low = 0;
+    /* Above about LNA+VGA 64 (amp on) the receiver's own noise already sits a few LSB above the
+       ADC floor, so more gain can't improve the SNR of a faded signal: it only clips when the
+       signal comes back (measured with the VTX off: noise rms ~4 at 64, ~34 at 86). */
+    const int gmax = 64 + (C.amp ? 0 : 14);
+    int low = 0, sinceclip = 100;
     double rms, clip;
     fa_take(&rms, &clip);
     while (!quit && !g_stop) {
@@ -1223,10 +1227,23 @@ static void *agc_thr(void *arg)
         if (ct_phase) { pthread_mutex_unlock(&gmx); low = 0; continue; }   /* gain scan owns it */
         double dt = 20 * log10(target / fmax(rms, 0.5));
         int want = 2 * (int)lround(dt / 2), d = 0;
+        sinceclip++;
         if (clip > 1e-2) d = want < -8 ? want : -8;      /* clipping hides the true level: cut hard */
-        else if (clip > 1e-3 || rms > 75) d = want < -4 ? want : -4;
-        else if (rms < 10) { if (++low >= 2) d = want > 12 ? 12 : want; }
+        /* FM has a constant envelope: rms up to ~120 still fits the ADC, so cut only on clipping */
+        else if (clip > 1e-3 || rms > 115) d = want < -4 ? want : -4;
+        else if (rms < 10) {
+            /* a fade right after a strong spell is usually brief: wait longer before chasing it,
+               unless the ADC is really starved */
+            int need = (sinceclip < 20 && rms > 4) ? 8 : 2;
+            if (++low >= need) {
+                int room = gmax - (cur_lna + cur_vga);
+                d = want > 12 ? 12 : want;
+                if (d > room) d = room > 0 ? room & ~1 : 0;
+                if (!d) low = 0;
+            }
+        }
         else low = 0;
+        if (d < 0) sinceclip = 0;
         if (d < -12) d = -12;
         if (d) {
             low = 0;
