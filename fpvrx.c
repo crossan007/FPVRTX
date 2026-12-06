@@ -27,6 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -92,6 +93,13 @@ extern const char *hackrf_error_name(int);
 static hackrf_device *hdev = NULL;
 static volatile sig_atomic_t g_stop = 0;
 
+static double mono_now(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + t.tv_nsec * 1e-9;
+}
+
 enum { S_FREE, S_FILLED, S_BUSY, S_DONE, S_DECODING, S_DECODED };
 
 typedef struct {
@@ -101,6 +109,7 @@ typedef struct {
     long clip;     /* samples at the ADC rails */
     long seq;
     int state;
+    double tarr;   /* when the block's last sample arrived over USB (monotonic s; 0 = unknown) */
 } slot_t;
 
 /* measurements for the auto-tuner, accumulated by the pipeline, drained by the controller */
@@ -120,6 +129,7 @@ typedef struct {
     uint8_t *rgb;
     int parity, nlines, state;
     long seq;
+    double tarr;   /* when the field's last line arrived over USB (0 = unknown) */
 } field_t;
 
 static slot_t *slots;
@@ -227,6 +237,10 @@ static volatile long st_ovf = 0;
 /* fast level meter, measured here at the ADC so the AGC sees its own changes within
    milliseconds instead of after the pipeline's backlog (guarded by rmx) */
 static long fa_pwr = 0, fa_n = 0, fa_clip = 0;
+/* arrival log: ring position after each USB transfer, and when it came (guarded by rmx) */
+#define TQN 2048
+static struct { size_t end; double t; } tq[TQN];
+static long tqn = 0;
 
 static int rx_cb(hackrf_transfer *t)
 {
@@ -251,10 +265,32 @@ static int rx_cb(hackrf_transfer *t)
         memcpy(ring + pos, t->buffer, first);
         memcpy(ring, t->buffer + first, n - first);
         rhead += n;
+        tq[tqn % TQN].end = rhead; tq[tqn % TQN].t = mono_now(); tqn++;
         pthread_cond_signal(&rcv);
     }
     pthread_mutex_unlock(&rmx);
     return (quit || g_stop) ? -1 : 0;
+}
+
+/* arrival time of the transfer holding ring byte position pos-1 (call with rmx held) */
+static double arrival_of(size_t pos)
+{
+    double t = 0;
+    for (long k = tqn - 1; k >= 0 && k >= tqn - TQN; k--) {
+        if (tq[k % TQN].end < pos) break;
+        t = tq[k % TQN].t;
+    }
+    return t;
+}
+
+static double rd_tarr = 0;   /* arrival time of the last byte returned by ring_read */
+
+/* drop everything queued (samples from before a retune) */
+static void ring_flush(void)
+{
+    pthread_mutex_lock(&rmx);
+    rtail = rhead;
+    pthread_mutex_unlock(&rmx);
 }
 
 static int ring_read(void *buf, size_t n)
@@ -272,6 +308,7 @@ static int ring_read(void *buf, size_t n)
     memcpy(buf, ring + pos, first);
     memcpy((uint8_t *)buf + first, ring, n - first);
     rtail += n;
+    rd_tarr = arrival_of(rtail);
     pthread_mutex_unlock(&rmx);
     return 1;
 }
@@ -305,6 +342,7 @@ static void *reader_thr(void *arg)
         }
         pthread_mutex_lock(&mx);
         s->seq = seq;
+        s->tarr = hdev ? rd_tarr : 0;
         s->state = S_FILLED;
         blocks_read = seq + 1;
         wake();
@@ -531,11 +569,14 @@ static field_t *acquire_field(int parity)
 static int g_debug = 0;
 static int cmp_double(const void *a, const void *b);
 
+static double sy_line_tarr = 0;   /* arrival time of the line the sync stage is on */
+
 static void emit_field(field_t *f, int nlines)
 {
     if (g_debug) fprintf(stderr, "field %ld: %d lines, parity %d\n", f ? f->seq : -1L, nlines, f ? f->parity : -1);
     if (!f) return;
     pthread_mutex_lock(&mx);
+    f->tarr = sy_line_tarr;
     f->nlines = nlines;
     f->state = S_FILLED;
     wake();
@@ -581,6 +622,7 @@ static void *sync_thr(void *arg)
         }
         memcpy(acc + acc_len, s->out, sizeof(float) * BLK);
         acc_len += BLK;
+        double blk_tarr = s->tarr;
         {
             double vs = 0;
             for (int i = 0; i < BLK; i++) vs += s->out[i];
@@ -630,6 +672,7 @@ static void *sync_thr(void *arg)
         }
 
         while (locked && t + 2 * L + W + 16 < end) {
+            sy_line_tarr = blk_tarr > 0 ? blk_tarr - (end - t) / C.fs : 0;
             /* line-locked resample to 910 samples, normalised to IRE (blank=0, sync=-40) */
             float scale = (float)(40.0 / (blank - tip));
             double step = L / SPL;
@@ -866,6 +909,8 @@ static void write_ppm(const char *path, const uint8_t *img, int w, int h)
 #include "font.h"
 
 typedef struct { int w, h; const unsigned char *data; } font_t;
+static const font_t FT = { FONT_XS_W, FONT_XS_H, &font_xs[0][0] };
+static const font_t FR = { FONT_ROW_W, FONT_ROW_H, &font_row[0][0] };
 static const font_t FS = { FONT_S_W, FONT_S_H, &font_s[0][0] };
 static const font_t FL = { FONT_L_W, FONT_L_H, &font_l[0][0] };
 
@@ -951,12 +996,82 @@ static void render_status(uint8_t *img, int W, int H, const ui_t *u)
 
 static double cur_freq;                                  /* defined with the auto-tuner */
 static void chan_label(double hz, char *out, size_t n);  /* defined with the band plan */
+static int cur_lna, cur_vga, cur_amp;
+static volatile double ct_rms = 0, ct_snr = 0, ct_off = 0, ct_clip = 0;
+static volatile double g_lvl_rms = 0, g_lvl_clip = 0;    /* fast ADC level, smoothed */
+static volatile double g_burst = 0;                      /* colour burst amplitude, IRE */
+static volatile int g_stats = 1;                         /* nerd stats on screen ('s' toggles) */
+#define RSSI_K 16.0   /* dBFS - gain + K ~ dBm: rough, from the HackRF's noise floor (~-90 dBm / 20 MHz) */
 
-static double mono_now(void)
+static double rssi_dbm(void)
 {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return t.tv_sec + t.tv_nsec * 1e-9;
+    double r = g_lvl_rms;
+    if (r <= 0) return -120;
+    return 20 * log10(r / 127.0) - (cur_lna + cur_vga + 14 * cur_amp) + RSSI_K;
+}
+
+static int rssi_bars(double dbm)
+{
+    static const double th[5] = { -86, -80, -74, -67, -60 };
+    int n = 0;
+    while (n < 5 && dbm >= th[n]) n++;
+    return n;
+}
+
+/* signal bars, FPV-style: 5 rising columns; lit ones coloured by strength */
+static void draw_bars(uint8_t *img, int W, int H, int x, int y, int h, int n)
+{
+    uint8_t r = 90, g = 230, b = 110;
+    if (n <= 1) { r = 240; g = 80; b = 70; }
+    else if (n <= 3) { r = 240; g = 200; b = 70; }
+    for (int i = 0; i < 5; i++) {
+        int bh = h * (i + 1) / 5;
+        if (i < n) fill_rect(img, W, H, x + i * 6, y + h - bh, 4, bh, r, g, b, 255);
+        else fill_rect(img, W, H, x + i * 6, y + h - bh, 4, bh, 90, 90, 90, 200);
+    }
+}
+
+/* top-left: channel + signal bars + level.  Bottom: one full-width row of receiver stats. */
+static void draw_rx_osd(uint8_t *img, int W, int H, double fps, double lat)
+{
+    char lab[96], lvl[32];
+    chan_label(cur_freq, lab, sizeof lab);
+    double dbm = rssi_dbm();
+    snprintf(lvl, sizeof lvl, "%.0f dBm", dbm);
+    int bx = 14 + text_w(lab, &FS) + 12, bw = 5 * 6, lw = text_w(lvl, &FT);
+    fill_rect(img, W, H, 6, 6, bx + bw + 10 + lw + 2, FS.h + 10, 0, 0, 0, 150);
+    draw_text(img, W, H, 14, 11, lab, &FS, 255, 255, 255);
+    draw_bars(img, W, H, bx, 12, FS.h - 4, rssi_bars(dbm));
+    draw_text(img, W, H, bx + bw + 10, 11 + (FS.h - FT.h) / 2, lvl, &FT, 200, 205, 215);
+
+    if (!g_stats) return;
+    enum { NG = 8 };
+    char g[NG][40];
+    if (lat > 0) snprintf(g[2], 40, "lag %.0fms", lat * 1e3); else snprintf(g[2], 40, "lag --");
+    snprintf(g[0], 40, "SNR %.1fdB", ct_snr);
+    snprintf(g[1], 40, "%.1ffps", fps);
+    snprintf(g[3], 40, "amp%d LNA%d VGA%d", cur_amp, cur_lna, cur_vga);
+    snprintf(g[4], 40, "rms %.0f clip %.2f%%", g_lvl_rms, g_lvl_clip * 100);
+    snprintf(g[5], 40, "off %+.0fkHz", ct_off / 1e3);
+    snprintf(g[6], 40, "burst %.0f", g_burst);
+    snprintf(g[7], 40, "ovf %ld", (long)st_ovf);
+    /* spread the groups evenly across the row; drop from the end if they can't fit */
+    const int margin = 8, mingap = FR.w;
+    int ng = NG, tw;
+    for (;;) {
+        tw = 0;
+        for (int i = 0; i < ng; i++) tw += text_w(g[i], &FR);
+        if (ng <= 1 || tw + (ng - 1) * mingap <= W - 2 * margin) break;
+        ng--;
+    }
+    int rh = FR.h + 6, ry = H - rh;
+    fill_rect(img, W, H, 0, ry, W, rh, 0, 0, 0, 150);
+    double gap = ng > 1 ? (double)(W - 2 * margin - tw) / (ng - 1) : 0;
+    double x = margin;
+    for (int i = 0; i < ng; i++) {
+        draw_text(img, W, H, (int)lround(x), ry + 3, g[i], &FR, 60, 255, 60);
+        x += text_w(g[i], &FR) + gap;
+    }
 }
 
 static void *writer_thr(void *arg)
@@ -965,8 +1080,8 @@ static void *writer_thr(void *arg)
     const int W = C.width, H = 2 * C.vlines;
     const size_t rowb = (size_t)W * 3;
     uint8_t *frame = calloc((size_t)H * rowb, 1);
-    long next = 0, nout = 0;
-    double last_field = mono_now(), last_status = 0;
+    long next = 0, nout = 0, nvid = 0;
+    double last_field = mono_now(), last_status = 0, fps_t0 = mono_now(), fps = 0, lat = 0;
     for (;;) {
         field_t *f = NULL;
         int stop = 0;
@@ -993,6 +1108,7 @@ static void *writer_thr(void *arg)
             pthread_mutex_lock(&uimx);
             u = UI;
             pthread_mutex_unlock(&uimx);
+            if (now - fps_t0 >= 1.0) { fps = nvid / (now - fps_t0); nvid = 0; fps_t0 = now; }
             if (!u.active) {
                 if (now - last_field < 0.5) continue;
                 char lab[96];
@@ -1023,6 +1139,7 @@ static void *writer_thr(void *arg)
             if (!C.weave && r + 1 < H) memcpy(frame + (r + 1) * rowb, src, rowb);
         }
         if (!C.weave && p == 1) memcpy(frame, f->rgb, rowb);
+        double ftarr = f->tarr;
 
         pthread_mutex_lock(&mx);
         f->state = S_FREE;
@@ -1030,13 +1147,7 @@ static void *writer_thr(void *arg)
         pthread_mutex_unlock(&mx);
         next++;
 
-        if (hdev) {
-            /* active channel, top left */
-            char lab[96];
-            chan_label(cur_freq, lab, sizeof lab);
-            fill_rect(frame, W, H, 6, 6, text_w(lab, &FS) + 16, FS.h + 10, 0, 0, 0, 150);
-            draw_text(frame, W, H, 14, 11, lab, &FS, 255, 255, 255);
-        }
+        if (hdev || getenv("FPVRX_OSD")) draw_rx_osd(frame, W, H, fps, lat);   /* FPVRX_OSD: layout check on files */
 
         if (C.snap && nout == C.snap_frame) write_ppm(C.snap, frame, W, H);
         if (!C.nulout && !write_full(1, frame, (size_t)H * rowb)) {
@@ -1047,6 +1158,12 @@ static void *writer_thr(void *arg)
             break;
         }
         nout++;
+        /* frame rate, and how far behind live the frame was when handed to the display:
+           USB arrival of its last line -> written to the pipe (ffplay adds ~1-2 frames) */
+        double now = mono_now();
+        if (ftarr > 0) { double l = now - ftarr; lat = lat > 0 ? lat + 0.1 * (l - lat) : l; }
+        nvid++;
+        if (now - fps_t0 >= 1.0) { fps = nvid / (now - fps_t0); nvid = 0; fps_t0 = now; }
     }
     free(frame);
     pthread_mutex_lock(&mx);
@@ -1061,9 +1178,7 @@ static void *writer_thr(void *arg)
 /* ------------------------------------------------------------------ */
 /* Auto-tuner: frequency centring + gain control, live on the HackRF   */
 
-static double cur_freq;
-static int cur_lna, cur_vga, cur_amp, g_scanned = 0;
-static volatile double ct_rms = 0, ct_snr = 0, ct_off = 0, ct_clip = 0;
+static int g_scanned = 0;
 static volatile int ct_phase = 0;   /* 0 acquire/track, 1 gain scan */
 
 static void ms_sleep(int ms)
@@ -1225,6 +1340,10 @@ static void *agc_thr(void *arg)
         ms_sleep(100);
         long n = fa_take(&rms, &clip);
         if (n < (long)(0.05 * C.fs)) continue;          /* stalled stream */
+        /* smoothed level for the on-screen signal meter (~0.3 s) */
+        g_lvl_rms = g_lvl_rms > 0 ? g_lvl_rms + 0.3 * (rms - g_lvl_rms) : rms;
+        g_lvl_clip = g_lvl_clip + 0.3 * (clip - g_lvl_clip);
+        if (!C.auto_gain) continue;
         pthread_mutex_lock(&gmx);
         if (ct_phase) { pthread_mutex_unlock(&gmx); low = 0; continue; }   /* gain scan owns it */
         double dt = 20 * log10(target / fmax(rms, 0.5));
@@ -1266,7 +1385,10 @@ static void *agc_thr(void *arg)
                         (cur_lna + cur_vga + 14 * cur_amp) - (ol + ov + 14 * oa));
         }
         pthread_mutex_unlock(&gmx);
-        if (d) { ms_sleep(20); fa_take(&rms, &clip); }   /* drop samples from before the change */
+        if (d) {
+            ms_sleep(20); fa_take(&rms, &clip);          /* drop samples from before the change */
+            g_lvl_rms *= pow(10, d / 20.0);              /* keep the meter continuous across the step */
+        }
     }
     return NULL;
 }
@@ -1309,11 +1431,26 @@ static void *dump_thr(void *arg)
     return NULL;
 }
 
+/* terminal keys, one keypress each (no Enter needed): d/Enter dump, s stats, q quit.
+   read(2) rather than stdio: a thread blocked in fgets() holds stdin's lock, and exit() then
+   waits on it forever (that was the "can't Ctrl-C back to the shell" hang). */
+static struct termios tio_saved;
+static volatile sig_atomic_t tio_raw = 0;
+
+static void tty_restore(void)
+{
+    if (tio_raw) { tcsetattr(0, TCSANOW, &tio_saved); tio_raw = 0; }
+}
+
 static void *key_thr(void *arg)
 {
     (void)arg;
-    char line[256];
-    while (fgets(line, sizeof line, stdin)) dump_req = 1;
+    char c;
+    while (!g_stop && read(0, &c, 1) == 1) {
+        if (c == 'd' || c == 'D' || c == '\n' || c == '\r') { if (dbuf) dump_req = 1; }
+        else if (c == 's' || c == 'S') g_stats = !g_stats;
+        else if (c == 'q' || c == 'Q') g_stop = 1;
+    }
     return NULL;
 }
 
@@ -1541,7 +1678,8 @@ static void discard_bytes(size_t n)
 static int capture_at(double f, int8_t *buf, size_t nsamp)
 {
     apply_freq(f);
-    discard_bytes((size_t)1536 << 10);
+    ring_flush();                         /* everything queued is from before the retune */
+    discard_bytes((size_t)1536 << 10);    /* plus what's still in flight in USB transfers */
     return ring_read(buf, nsamp * 2);
 }
 
@@ -1801,7 +1939,15 @@ static double scan_channels(void)
     return best_f;
 }
 
-static void on_signal(int sig) { (void)sig; g_stop = 1; }
+static void on_signal(int sig)
+{
+    (void)sig;
+    if (g_stop) {                                   /* second Ctrl-C: leave now */
+        if (tio_raw) tcsetattr(0, TCSANOW, &tio_saved);
+        _exit(130);
+    }
+    g_stop = 1;
+}
 
 static void usage(void)
 {
@@ -1963,12 +2109,14 @@ int main(int argc, char **argv)
         }
         if (scan_only || g_stop || C.freq <= 0) {
             hackrf_stop_rx(hdev); hackrf_close(hdev); hackrf_exit();
-            return C.freq > 0 ? 0 : 2;
+            fflush(stderr);
+            _exit(C.freq > 0 ? 0 : 2);
         }
         apply_freq(C.freq);
         ms_sleep(1000);                       /* leave the result on screen briefly */
-        discard_bytes(RING / 2 > rhead - rtail ? rhead - rtail : RING / 2);
+        ring_flush();
         discard_bytes((size_t)1536 << 10);
+        st_ovf = 0;                           /* count live drops only; the scan idles the ring */
         ui_set(0, NULL, NULL, -1);
     }
 
@@ -1978,16 +2126,25 @@ int main(int argc, char **argv)
         dbuf = malloc((size_t)DUMPN * BLK * 2);
         if (!dbuf) fprintf(stderr, "fpvrx: no memory for the dump buffer; dumps off\n");
         else {
-            pthread_t dt, kt;
+            pthread_t dt;
             pthread_create(&dt, NULL, dump_thr, NULL);
-            if (isatty(0)) {
-                pthread_create(&kt, NULL, key_thr, NULL);
-                if (!C.quiet) fprintf(stderr, "fpvrx: press Enter here to save the last 2 s of raw signal to %s\n", g_dump_dir);
-            }
         }
     }
+    if (hdev && isatty(0)) {
+        pthread_t kt2;
+        if (tcgetattr(0, &tio_saved) == 0) {
+            struct termios t = tio_saved;
+            t.c_lflag &= ~(ICANON | ECHO);           /* keys arrive one at a time; Ctrl-C still works */
+            t.c_cc[VMIN] = 1; t.c_cc[VTIME] = 0;
+            if (tcsetattr(0, TCSANOW, &t) == 0) tio_raw = 1;
+        }
+        pthread_create(&kt2, NULL, key_thr, NULL);
+        if (!C.quiet)
+            fprintf(stderr, "fpvrx: keys here: s = stats on/off, q = quit%s\n",
+                    dbuf ? ", d or Enter = save the last 2 s of raw signal" : "");
+    }
     if (hdev && (C.auto_freq || C.auto_gain || dbuf)) pthread_create(&ct, NULL, ctl_thr, NULL);
-    if (hdev && C.auto_gain) { pthread_t at; pthread_create(&at, NULL, agc_thr, NULL); }
+    if (hdev) { pthread_t at; pthread_create(&at, NULL, agc_thr, NULL); }   /* level meter + AGC */
     pthread_create(&rd, NULL, reader_thr, NULL);
 
     struct timespec t0;
@@ -2009,9 +2166,10 @@ int main(int argc, char **argv)
         if (dt < 1.0) continue;
         t0 = t1;
         long b = st_blocks, f = st_fields;
+        g_burst = st_burst_n > 0 ? st_burst / st_burst_n : 0;
+        st_burst = 0; st_burst_n = 0;
         if (!C.quiet) {
-            double bu = st_burst_n > 0 ? st_burst / st_burst_n : 0;
-            st_burst = 0; st_burst_n = 0;
+            double bu = g_burst;
             if (hdev)
                 fprintf(stderr, "fpvrx: %4.1f MS/s %3.0f f/s drop %ld %s burst %4.1f | %.3f MHz off %+5.0f kHz | amp %d LNA %2d VGA %2d rms %3.0f SNR %4.1f dB | ovf %ld\n",
                         (b - pb) * (double)BLK / dt / 1e6, (f - pf) / dt, (long)st_fdrop,
@@ -2037,6 +2195,9 @@ int main(int argc, char **argv)
         if (!C.quiet) fprintf(stderr, "fpvrx: HackRF closed (last: %.3f MHz, LNA %d, VGA %d)\n", cur_freq / 1e6, cur_lna, cur_vga);
     }
     (void)rd; (void)sy; (void)wr; (void)ct;
-    /* all output is written once the writer is done; remaining threads end with the process */
-    return 0;
+    /* all output is written once the writer is done; remaining threads end with the process.
+       _exit, not return: exit() would wait on stdio locks other threads may hold. */
+    tty_restore();
+    fflush(stderr);
+    _exit(0);
 }
