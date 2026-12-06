@@ -45,6 +45,7 @@ REC_MODE=clean ./fpv.sh          # record only the clean file (default: clean + 
 | `a` | auto-rescan on / off: rescan whenever no video has arrived for 5 s (off by default; `RESCAN=1` starts with it on) |
 | `r` | start / stop recording |
 | `s` | cycle the stats at the bottom: receiver table → receiver + sync tracker (lock, relocks, lines with no edge / outliers, timing jitter, pulse width, line length, tip/blank levels) → off |
+| `l` | latency test on / off: opens a flashing window and measures its delayed copies (see [Latency test](#latency-test)) |
 | `b` | switch the HackRF baseband filter between 15 and 20 MHz (for A/B tests: the log prints the average SNR of each setting at every switch) |
 | `d` or Enter | save the last 2 s of raw radio signal (for debugging) |
 | `q` | quit (Ctrl-C works too; press it twice to force) |
@@ -70,18 +71,43 @@ REC_MODE=clean ./fpv.sh          # record only the clean file (default: clean + 
   - The dBm figure is estimated from the ADC level and the gain settings. It's approximate, roughly ±5 dB.
   - A blinking **REC** shows while recording.
 - **Top right:** the time of day from this PC's clock, to 1/100 s (`22:41:05.37`). It's the moment the frame's last line arrived from the HackRF, so it lines up with the timestamps in the terminal log. It's in the live view and the `-stats` recording; the clean recording has no overlays.
-- **Bottom row (green; `s` toggles):**
+- **Bottom (`s` cycles: receiver table → + sync band → off):** a table, each measurement's name over its value.
 
-  | stat | meaning |
+  | column | meaning |
   |---|---|
   | SNR | video signal-to-noise ratio, measured on the sync pulses |
-  | fps | output frame rate (59.94 when locked) |
-  | lag | time from the samples arriving over USB to the frame reaching ffplay. ffplay adds about 1–2 frames; the camera and VTX add their own delay. |
-  | AMP, LNA, VGA, BB | current gain settings, and the baseband filter in MHz (shown once `BBF`/`--bb-filter` is set or `b` pressed). For a few seconds after locking this reads **GAIN SCAN** (yellow) while the receiver compares LNA settings; the other stats stay live meanwhile. If the signal fades during the comparison, it keeps the old gains and retries later. |
-  | rms, clip | ADC level (of 127) and the fraction of samples clipping |
-  | off | how far the signal is from the tuned frequency |
-  | burst | colour burst strength (IRE) |
-  | ovf | samples dropped because the computer fell behind; shown only when not 0 |
+  | FPS | output frame rate (59.94 when locked) |
+  | LAG | time from the samples arriving over USB to the frame reaching ffplay. ffplay adds about 1–2 frames; the camera and VTX add their own delay. |
+  | AMP, LNA, VGA | current gain settings. For a few seconds after locking AMP reads **GAIN SCAN** (yellow) while the receiver compares LNA settings; the other stats stay live meanwhile. If the signal fades during the comparison, it keeps the old gains and retries later. |
+  | BB | the HackRF baseband filter in MHz (shown once `BBF`/`--bb-filter` is set or `b` pressed) |
+  | CH FILT, DEV | the channel filter's cutoff (± MHz, or `off`) and the transmitter's measured peak deviation |
+  | RMS, CLIP | ADC level (of 127) and the fraction of samples clipping |
+  | OFFSET | how far the signal is from the tuned frequency |
+  | OVF | samples dropped because the computer fell behind; shown only when not 0 |
+  | BURST | colour burst strength (IRE) |
+
+  **Sync band** (above it, after a second `s`): the h-sync tracker. SYNC (`LOCK`/`HUNT`), RELOCK (count), NO EDGE and OUTLIER (share of lines in the last second with no sync edge found, or one too far from where it was expected; yellow from 1%), JITTER (line timing noise), PULSE (learnt sync width), LINE (line length against nominal, ppm), TIP and BLANK (the levels, as frequencies from the tuned centre). `FPVRX_OSD=2` starts with it shown.
+
+## Latency test
+
+Measures glass-to-glass latency of this receiver against analog goggles, camera and VTX included.
+
+1. Run `./fpv.sh` and press `l`. A second window opens and flashes black and white in a fixed pseudo-random order (30 changes a second; skip this if flashing light affects you).
+2. Arrange the PC screen so that both windows are visible (Wayland won't let fpvrx place them), and put the goggles' screen beside it (EV800D: eyepiece off).
+3. Point the drone's camera so that it sees the flash window, our video window and the goggles' screen. The flash window should fill a fair part of the view, since its copy on the goggles is that view shrunk again.
+
+fpvrx then finds every copy of the flash in the picture by matching each part's brightness over the last 4 s against the sequence. It draws a box on each: **REF** is the flash seen directly, **A**, **B**, … its copies, in order of delay. Each copy's delay is shown, against the direct view:
+
+- the copy in our video window: this receiver's glass-to-glass latency;
+- the copy on the goggles: theirs.
+
+There are also copies of copies (the video window inside itself, the goggles inside the video window), at the sums of those delays. Anything that flickers with the flash at almost no delay (the room it lights, the camera's exposure following it) counts as part of the direct view. The latency band above the stats lists the delays, and the terminal logs them every 5 s with each box's position. Press `l` again to stop.
+
+**Pressing `d` during the test** saves the last 2 s of raw signal as usual, and its `.txt` gets `lat_t0`: when the sequence started, relative to the dump. `./fpvrx --lat-t0 <lat_t0> < dump.iq` then runs the same detection offline.
+
+- **No clock sync is needed**, and it doesn't matter when the flash window really updated: every copy is timed against the direct view in the same camera picture. Each block row is timed by when its own line arrived, so the camera's top-to-bottom scan doesn't bias the result.
+- **The goggles draw each line as it arrives; fpvrx shows whole frames.** So the difference depends on where the flash sits in the camera's view: near the top it's up to one field (~16 ms) larger than near the bottom. Mid-height gives a fair figure.
+- **One reading covers 4 s.** The monitor (60 Hz) and the camera (59.94 Hz) drift past each other every ~17 s, so readings vary by a few ms; average several log lines.
 
 ## Recording
 
@@ -174,7 +200,7 @@ make test-ref        # accept the current decoded pictures as the new reference
 
 A change to the decoded picture is reported as a warning against `tests/ref/`, so intended improvements can be accepted with `make test-ref`.
 
-- **Synthetic signals** come from `gen_test.py` and are cached in `tests/data/gen/`. The same arguments always produce the same file.
+- **Synthetic signals** come from `gen_test.py` (and `gen_latency.py` for the latency test) and are cached in `tests/data/gen/`. The same arguments always produce the same file.
 - **Real captures** are not in git because they're large. Put them in `tests/data/`:
   - `drone-good.iq`: a strong, clean signal;
   - `drone-fading.iq`: a fading one (any raw-signal dump works).
@@ -198,6 +224,7 @@ Debug environment variables:
 | `fpvrx.c` | the receiver |
 | `fpv.sh` | launcher: fpvrx → ffplay, with recording and dump directories |
 | `gen_test.py` | synthetic test-signal generator (NTSC colour bars, FM, noise) |
+| `gen_latency.py` | synthetic latency-test signal: a flashing patch and two delayed copies |
 | `gen_font.py` → `font.h` | on-screen fonts, pre-stretched for 4:3 display |
 | `tests/run.py`, `tests/ref/` | regression tests and reference pictures (those for the real captures go in `tests/data/ref/`) |
 | `Makefile` | build and test |

@@ -62,6 +62,16 @@ def synth(name, secs, snr, dev, invert=0, amp=40.0, seed=1):
     return path
 
 
+def synth_latency(secs, snr, delays, glow=0):
+    """latency-test capture: a flashing patch and its copies delayed by delays (ms), cached"""
+    os.makedirs(GEN, exist_ok=True)
+    path = os.path.join(GEN, f"latency-{secs}-{snr}-{'-'.join(str(d) for d in delays)}-g{glow}.iq")
+    if not os.path.exists(path):
+        subprocess.run([sys.executable, "-I", os.path.join(ROOT, "gen_latency.py"), path, str(secs), str(snr),
+                        *[str(d) for d in delays], f"--glow={glow}"], check=True, stdout=subprocess.DEVNULL)
+    return path
+
+
 def degraded(src, name, rms, dc, noise, seed=1):
     """a real capture made weak: scaled down to rms (of 127), fixed DC offset, extra noise, requantised"""
     os.makedirs(GEN, exist_ok=True)
@@ -169,6 +179,17 @@ def check_fields(name, iq, good_min):
     alt = np.mean([f[i][1] != f[i + 1][1] for i in range(len(f) - 1)]) * 100
     ok = good >= good_min and alt >= good_min
     check(name, ok, f"{len(f)} fields, {good:.0f}% 269/270 lines, parity alternates {alt:.0f}% (>= {good_min}%)")
+
+
+def check_latency(name, iq, delays, tol):
+    """--latency on a synthetic capture: the copies' delays against the direct view, within tol ms"""
+    p = run(iq, "--null", "--latency")
+    line = next((l for l in p.stderr.decode(errors="replace").splitlines() if "lat  ref" in l), "")
+    got = sorted(float(m) for m in re.findall(r"\| [A-Z] ([+-][0-9.]+) ms", line))
+    want = sorted(delays)
+    ok = len(got) == len(want) and all(abs(g - w) <= tol for g, w in zip(got, want))
+    check(name, ok, f"copies at {', '.join(f'{g:+.1f}' for g in got) or 'none'} ms "
+                    f"(want {', '.join(f'+{w}' for w in want)} +-{tol})")
 
 
 def check_speed(name, iq, secs, min_x):
@@ -286,6 +307,11 @@ def main():
         else:
             check_jitter("line jitter through fades", fad, 0.15, 0.10)
             check_fields("fields through fades", fad, 80)
+
+    if group("latency test"):
+        check_latency("copies found and timed (20 dB)", synth_latency(2.5, 20, [70, 35]), [35, 70], 1.5)
+        check_latency("copies found and timed (10 dB)", synth_latency(2.5, 10, [70, 35]), [35, 70], 2.0)
+        check_latency("room lit by the flash: not a copy", synth_latency(2.5, 20, [70, 35], glow=4), [35, 70], 1.5)
 
     if group("recording"):
         check_recording("record clean + stats (H.264/5)", synth("bars", 1.0, 30, 6), tmp)

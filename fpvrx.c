@@ -27,7 +27,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
@@ -181,6 +184,7 @@ typedef struct {
     int parity, nlines, state;
     long seq;
     double tarr;   /* when the field's last line arrived over USB (0 = unknown) */
+    double ts;     /* that line's position in the input, in seconds of samples from the start */
     /* FPVRX_TIMING: the emitting block's arrival / read / demod start / demod end, then sync
        emit, decode start / end (monotonic s) */
     double t_blk, t_rd, t_d0, t_d1, t_emit, t_c0, t_c1;
@@ -472,6 +476,7 @@ static int ring_read(void *buf, size_t n)
 /* rolling copy of the last ~2 s of raw IQ, written to disk on request (--dump-dir) */
 #define DUMPN 320                       /* blocks: 320 * 2^17 samples = 2.1 s at 20 MS/s */
 static int8_t *dbuf = NULL;
+static double dtarr[DUMPN];             /* each dumped block's arrival time */
 static long dpos = 0;
 static int dumping = 0;
 static pthread_mutex_t dmx = PTHREAD_MUTEX_INITIALIZER;
@@ -499,7 +504,10 @@ static void *reader_thr(void *arg)
         memcpy(hist, s->raw + BLK * 2, sizeof hist);
         if (dbuf) {
             pthread_mutex_lock(&dmx);
-            if (!dumping) memcpy(dbuf + (size_t)(dpos++ % DUMPN) * BLK * 2, s->raw + HIST * 2, (size_t)BLK * 2);
+            if (!dumping) {
+                dtarr[dpos % DUMPN] = rd_tarr;
+                memcpy(dbuf + (size_t)(dpos++ % DUMPN) * BLK * 2, s->raw + HIST * 2, (size_t)BLK * 2);
+            }
             pthread_mutex_unlock(&dmx);
         }
         pthread_mutex_lock(&mx);
@@ -745,6 +753,7 @@ static int g_debug = 0;
 static int cmp_double(const void *a, const void *b);
 
 static double sy_line_tarr = 0;   /* arrival time of the line the sync stage is on */
+static double sy_line_ts = 0;     /* and its position in the input (s) */
 static double sy_blk[4];          /* FPVRX_TIMING: the current block's tarr, t_rd, t_d0, t_d1 */
 
 static void emit_field(field_t *f, int nlines)
@@ -753,6 +762,7 @@ static void emit_field(field_t *f, int nlines)
     if (!f) return;
     pthread_mutex_lock(&mx);
     f->tarr = sy_line_tarr;
+    f->ts = sy_line_ts;
     if (g_timing) {
         f->t_blk = sy_blk[0]; f->t_rd = sy_blk[1]; f->t_d0 = sy_blk[2]; f->t_d1 = sy_blk[3];
         f->t_emit = mono_now();
@@ -892,6 +902,7 @@ static void *sync_thr(void *arg)
 
         while (locked && t + 2 * L + W + 16 < end) {
             sy_line_tarr = blk_tarr > 0 ? blk_tarr - (end - t) / C.fs : 0;
+            sy_line_ts = t / C.fs;
             /* line-locked resample to 910 samples, normalised to IRE (blank=0, sync=-40) */
             float scale = (float)(40.0 / (blank - tip));
             double step = L / SPL;
@@ -1810,8 +1821,402 @@ static void draw_rec_ind(uint8_t *img, int W, int H)
     draw_text(img, W, H, cx + 10, 11 + (FS.h - FT.h) / 2, rl, &FT, 240, 90, 90);
 }
 
+/* ------------------------------------------------------------------ */
+/* Latency test ('l' live, --latency on files)                         */
+/* A second window (an ffplay fed by lat_flash_thr) flashes black/white in a pseudo-random order: an
+   8-bit LFSR, 255 steps of 1/30 s (8.5 s period). The drone's camera sees the flash directly, its
+   copy in our video window and its copy on the goggles' screen: the same sequence, each delayed by
+   its own path. The detector correlates the brightness of every block of the decoded picture over
+   the last ~4 s with the sequence at each delay, groups the blocks that fit into clusters, and gives
+   each cluster's delay against the direct view (the smallest delay): the glass-to-glass latency of
+   that path, with no clock sync and no dependence on when the flash window really updated. Each
+   block row is timed by when its own line arrived, so the camera's top-to-bottom scan doesn't bias
+   it. The work runs in its own low-priority thread, off the per-field path. */
+#define LAT_STEP (1.0 / 30)     /* seconds per flash state */
+#define LAT_N 255               /* sequence length */
+#define LAT_BX 10               /* block: pixels across */
+#define LAT_BY 4                /* block: field lines down */
+#define LAT_NF 256              /* fields kept (~4.3 s) */
+#define LAT_TMIN (-0.1)         /* delays searched, s (negative: a file's time base is arbitrary) */
+#define LAT_TMAX 0.5
+#define LAT_FIT1 0.5            /* a block belongs to the flash (or a copy) if it fits at least this well */
+#define LAT_DMIN 0.006          /* copies are at least 6 ms after the direct view (nothing real is faster) */
+#define LAT_NC 6                /* clusters reported */
+#define LAT_EVERY 5             /* log every 5th evaluation (one a second) */
+
+static uint8_t lat_seq[LAT_N];
+static volatile int lat_on = 0;            /* detector running (live: with the flash window) */
+static int lat_want = 0;                   /* --latency */
+static double lat_t0_opt = 0;              /* --lat-t0 */
+static int lat_file = 0;                   /* from a file: synthetic field times, sequence from t = 0 */
+static double lat_t0 = 0;                  /* when step 0 of the sequence is written (mono clock) */
+static int lat_gw = 0, lat_gh = 0;         /* block grid */
+static uint8_t *lat_lum = NULL;            /* ring: LAT_NF fields x gh x gw block means */
+static double lat_tf[LAT_NF];              /* when field line vstart (block row 0's top) arrived */
+static long lat_nf = 0;                    /* fields pushed since the start */
+typedef struct { double dt, tau, spread, fit; int nblk, x0, y0, x1, y1; } lat_cl_t;
+typedef struct { int n, ok; lat_cl_t c[LAT_NC]; } lat_res_t;
+static lat_res_t lat_res;                  /* latest result; c[0] is the direct view */
+static pthread_mutex_t latmx = PTHREAD_MUTEX_INITIALIZER;   /* lat_lum/lat_tf/lat_nf/lat_res */
+static pid_t lat_pid = 0;                  /* the flash window's ffplay */
+static int lat_fd = -1;                    /* pipe to it */
+static pthread_t lat_ft;
+static volatile int lat_frun = 0;          /* flash thread running */
+
+static void lat_init(void)
+{
+    unsigned s = 1;
+    for (int i = 0; i < LAT_N; i++) {
+        lat_seq[i] = s & 1;
+        unsigned fb = (s ^ (s >> 2) ^ (s >> 3) ^ (s >> 4)) & 1;
+        s = (s >> 1) | (fb << 7);
+    }
+    lat_gw = C.width / LAT_BX;
+    lat_gh = C.vlines / LAT_BY;
+    lat_lum = malloc((size_t)LAT_NF * lat_gw * lat_gh);
+}
+
+static void lat_eval(lat_res_t *res);
+static inline double lat_state(long k) { return lat_seq[((k % LAT_N) + LAT_N) % LAT_N]; }
+
+/* the flash as a camera sees it at time t: the sequence averaged over one field's exposure */
+static double lat_sbox(double t)
+{
+    const double E = 1001.0 / 60000;
+    double u = (t - lat_t0) / LAT_STEP;
+    long k = (long)floor(u);
+    double b = lat_t0 + k * LAT_STEP;          /* start of step k */
+    if (t - E >= b) return lat_state(k);
+    return (lat_state(k) * (t - b) + lat_state(k - 1) * (b - (t - E))) / E;
+}
+
+/* writer: block means of a decoded field (before noise reduction) into the ring */
+static void lat_push(const field_t *f)
+{
+    if (!lat_lum) return;
+    const int W = C.width, gw = lat_gw, gh = lat_gh;
+    static uint8_t *tmp;
+    if (!tmp) tmp = malloc((size_t)gw * gh);
+    for (int r = 0; r < gh; r++)
+        for (int c = 0; c < gw; c++) {
+            int sum = 0;
+            for (int y = 0; y < LAT_BY; y++) {
+                const uint8_t *p = f->rgb + ((size_t)(r * LAT_BY + y) * W + c * LAT_BX) * 3;
+                for (int x = 0; x < LAT_BX; x += 2, p += 6) sum += 77 * p[0] + 150 * p[1] + 29 * p[2];
+            }
+            tmp[r * gw + c] = (uint8_t)(sum / (256 * LAT_BY * (LAT_BX / 2)));
+        }
+    double H = Lin / C.fs;
+    double tend = lat_file ? f->ts : f->tarr;    /* live: arrival time (mono); file: input time */
+    pthread_mutex_lock(&latmx);
+    memcpy(lat_lum + (size_t)(lat_nf % LAT_NF) * gw * gh, tmp, (size_t)gw * gh);
+    lat_tf[lat_nf % LAT_NF] = tend - (f->nlines - C.vstart) * H;
+    lat_nf++;
+    long nf = lat_nf;
+    pthread_mutex_unlock(&latmx);
+    if (lat_file && nf % 60 == 0) {             /* from a file: update the boxes once a second of video */
+        lat_res_t r;
+        lat_eval(&r);
+        pthread_mutex_lock(&latmx);
+        lat_res = r;
+        pthread_mutex_unlock(&latmx);
+    }
+}
+
+static int lat_cmp_tau(const void *a, const void *b)
+{
+    double x = ((const lat_cl_t *)a)->tau, y = ((const lat_cl_t *)b)->tau;
+    return (x > y) - (x < y);
+}
+
+/* group blocks into clusters: 4-connected, fit >= thr, delays within 6 ms of their neighbour's,
+   blocks with skip set left out. lab gets each block's cluster (1-based, 0 = none). */
+static int lat_cluster(int gw, int gh, const float *tau, const float *fit, const uint8_t *skip, float thr,
+                       int *lab, lat_cl_t *cl, int maxc)
+{
+    const int nb = gw * gh;
+    int *stk = malloc(sizeof(int) * nb), ncl = 0;
+    memset(lab, 0, sizeof(int) * nb);
+    for (int b0 = 0; b0 < nb && ncl < maxc; b0++) {
+        if (fit[b0] < thr || lab[b0] || (skip && skip[b0])) continue;
+        int sp = 0, nbk = 0;
+        double st = 0, st2 = 0, sf = 0;
+        int x0 = gw, y0 = gh, x1 = -1, y1 = -1;
+        lab[b0] = ncl + 1; stk[sp++] = b0;
+        while (sp) {
+            int b = stk[--sp], bx = b % gw, by = b / gw;
+            nbk++; st += tau[b]; st2 += (double)tau[b] * tau[b]; sf += fit[b];
+            x0 = bx < x0 ? bx : x0; x1 = bx > x1 ? bx : x1;
+            y0 = by < y0 ? by : y0; y1 = by > y1 ? by : y1;
+            const int nx[4] = { bx - 1, bx + 1, bx, bx }, ny[4] = { by, by, by - 1, by + 1 };
+            for (int k = 0; k < 4; k++) {
+                if (nx[k] < 0 || nx[k] >= gw || ny[k] < 0 || ny[k] >= gh) continue;
+                int e = ny[k] * gw + nx[k];
+                if (lab[e] || fit[e] < thr || (skip && skip[e]) || fabs(tau[e] - tau[b]) > 0.006) continue;
+                lab[e] = ncl + 1; stk[sp++] = e;
+            }
+        }
+        lat_cl_t *q = &cl[ncl++];
+        q->nblk = nbk; q->tau = st / nbk; q->fit = sf / nbk; q->dt = 0;
+        q->spread = sqrt(fmax(0, st2 / nbk - q->tau * q->tau));
+        q->x0 = x0; q->y0 = y0; q->x1 = x1; q->y1 = y1;
+    }
+    free(stk);
+    return ncl;
+}
+
+/* normalised correlation of y (unit norm, zero mean) with x over n samples */
+static float lat_ncorr(const float *x, const float *y, int n)
+{
+    double m = 0, q = 0, s = 0;
+    for (int i = 0; i < n; i++) m += x[i];
+    m /= n;
+    for (int i = 0; i < n; i++) { double v = x[i] - m; q += v * v; s += v * y[i]; }
+    return q > 0 ? (float)(s / sqrt(q)) : -2.f;
+}
+
+/* Each block against the sequence (exposure-averaged) at every delay; clusters of blocks that fit.
+   The direct view is the earliest cluster of 3+ blocks, with every cluster within 5 ms of it
+   (other parts of the window, the room lit by it, the camera's exposure following it); the copies
+   are the other clusters, by delay after it. Fills *res from the fields in the ring. */
+static void lat_eval(lat_res_t *res)
+{
+    memset(res, 0, sizeof *res);
+    const int gw = lat_gw, gh = lat_gh, nb = gw * gh;
+    uint8_t *lum = malloc((size_t)LAT_NF * nb);
+    double tf[LAT_NF];
+    int nv = 0;
+    pthread_mutex_lock(&latmx);
+    long n0 = lat_nf > LAT_NF ? lat_nf - LAT_NF : 0;
+    for (long i = n0; i < lat_nf; i++) {
+        double t = lat_tf[i % LAT_NF];
+        /* live: only fields whose every delay falls after the flash started */
+        if (!lat_file && t - LAT_TMAX - 0.05 < lat_t0) continue;
+        memcpy(lum + (size_t)nv * nb, lat_lum + (size_t)(i % LAT_NF) * nb, nb);
+        tf[nv++] = t;
+    }
+    pthread_mutex_unlock(&latmx);
+    if (nv < 90) { free(lum); return; }        /* under 1.5 s: not enough to go on */
+
+    const double H = Lin / C.fs, dstep = 0.004;
+    const int ntau = (int)lround((LAT_TMAX - LAT_TMIN) / dstep) + 1;
+    float *Y = malloc(sizeof(float) * (size_t)nb * nv);          /* each block, zero mean, unit norm */
+    uint8_t *live = calloc(nb, 1);                                /* block brightness varies */
+    float *bsd = calloc(nb, sizeof(float));                       /* and by how much (rms) */
+    float *X = malloc(sizeof(float) * ntau * nv), *xr = malloc(sizeof(float) * nv);
+    float *btau = calloc(nb, sizeof(float)), *bfit = calloc(nb, sizeof(float));
+    for (int b = 0; b < nb; b++) {
+        float *y = Y + (size_t)b * nv;
+        double m = 0, q = 0;
+        for (int n = 0; n < nv; n++) m += lum[(size_t)n * nb + b];
+        m /= nv;
+        for (int n = 0; n < nv; n++) { y[n] = (float)(lum[(size_t)n * nb + b] - m); q += (double)y[n] * y[n]; }
+        if (q / nv < 9) continue;                     /* under 3 levels rms: nothing flashing here */
+        live[b] = 1;
+        bsd[b] = (float)sqrt(q / nv);
+        float k = (float)(1 / sqrt(q));
+        for (int n = 0; n < nv; n++) y[n] *= k;
+    }
+
+    for (int r = 0; r < gh; r++) {
+        double trow = (r * LAT_BY + LAT_BY / 2.0) * H;   /* the block row's middle line */
+        int any = 0;
+        for (int c = 0; c < gw; c++) any |= live[r * gw + c];
+        if (!any) continue;
+        for (int j = 0; j < ntau; j++) {
+            float *x = X + (size_t)j * nv;
+            double tau = LAT_TMIN + j * dstep, m = 0, q = 0;
+            for (int n = 0; n < nv; n++) { x[n] = (float)lat_sbox(tf[n] + trow - tau); m += x[n]; }
+            m /= nv;
+            for (int n = 0; n < nv; n++) { x[n] -= (float)m; q += (double)x[n] * x[n]; }
+            float k = q > 0 ? (float)(1 / sqrt(q)) : 0;
+            for (int n = 0; n < nv; n++) x[n] *= k;
+        }
+        for (int c = 0; c < gw; c++) {
+            int b = r * gw + c;
+            if (!live[b]) continue;
+            const float *y = Y + (size_t)b * nv;
+            int bj = 0; float best = -2;
+            for (int j = 0; j < ntau; j++) {
+                const float *x = X + (size_t)j * nv;
+                float s = 0;
+                for (int n = 0; n < nv; n++) s += x[n] * y[n];
+                if (s > best) { best = s; bj = j; }
+            }
+            if (best < 0.3f) continue;
+            /* refine at 1 ms around the coarse peak, then a parabola through the best three */
+            double tc = LAT_TMIN + bj * dstep, fr[9];
+            for (int d = 0; d < 9; d++) {
+                double tau = tc + (d - 4) * 0.001;
+                for (int n = 0; n < nv; n++) xr[n] = (float)lat_sbox(tf[n] + trow - tau);
+                fr[d] = lat_ncorr(xr, y, nv);
+            }
+            int bd = 0;
+            for (int d = 1; d < 9; d++) if (fr[d] > fr[bd]) bd = d;
+            double off = 0;
+            if (bd > 0 && bd < 8) {
+                double den = fr[bd - 1] - 2 * fr[bd] + fr[bd + 1];
+                if (den < 0) off = 0.5 * (fr[bd - 1] - fr[bd + 1]) / den;
+            }
+            btau[b] = (float)(tc + (bd - 4 + off) * 0.001);
+            bfit[b] = (float)fr[bd];
+        }
+    }
+    int *lab = malloc(sizeof(int) * nb);
+    lat_cl_t cl[256];
+    int ncl = lat_cluster(gw, gh, btau, bfit, NULL, LAT_FIT1, lab, cl, 256);
+    /* the direct view: the earliest cluster of 3+ blocks, and every cluster within 5 ms of it */
+    double tmin = 1e9;
+    for (int i = 0; i < ncl; i++) if (cl[i].nblk >= 3 && cl[i].tau < tmin) tmin = cl[i].tau;
+    uint8_t *ing = calloc(nb, 1);
+    int big = -1, ngrp = 0;
+    if (tmin < 1e9)
+        for (int i = 0; i < ncl; i++) {
+            if (cl[i].nblk < 2 || cl[i].tau > tmin + 0.005) continue;
+            if (cl[i].nblk >= 3 && (big < 0 || cl[i].fit > cl[big].fit)) big = i;
+            for (int b = 0; b < nb; b++) if (lab[b] == i + 1) { ing[b] = 1; ngrp++; }
+        }
+    if (big < 0) goto done;
+    res->c[0] = cl[big];
+    res->n = 1; res->ok = 1;
+    {   /* its box: the direct blocks that swing at least half as much as the strongest (the window
+           itself flashes black to white; the room it lights, and the camera's exposure, much less) */
+        float sdmax = 0;
+        for (int b = 0; b < nb; b++) if (ing[b] && bsd[b] > sdmax) sdmax = bsd[b];
+        int x0 = gw, y0 = gh, x1 = -1, y1 = -1;
+        for (int b = 0; b < nb; b++) {
+            if (!ing[b] || bsd[b] < 0.5f * sdmax) continue;
+            int bx = b % gw, by = b / gw;
+            x0 = bx < x0 ? bx : x0; x1 = bx > x1 ? bx : x1;
+            y0 = by < y0 ? by : y0; y1 = by > y1 ? by : y1;
+        }
+        if (x1 >= 0) { res->c[0].x0 = x0; res->c[0].y0 = y0; res->c[0].x1 = x1; res->c[0].y1 = y1; }
+    }
+
+    /* the copies: every other cluster, by its delay after the direct view */
+    {
+        lat_cl_t cc[256];
+        int ncc = lat_cluster(gw, gh, btau, bfit, ing, LAT_FIT1, lab, cc, 256);
+        int k = 0;
+        for (int i = 0; i < ncc; i++)
+            if (cc[i].nblk >= 2 && cc[i].tau - res->c[0].tau >= LAT_DMIN) cc[k++] = cc[i];
+        qsort(cc, k, sizeof cc[0], lat_cmp_tau);
+        for (int i = 0; i < k && res->n < LAT_NC; i++) {
+            cc[i].dt = cc[i].tau - res->c[0].tau;
+            res->c[res->n++] = cc[i];
+        }
+    }
+    res->c[0].nblk = ngrp;                         /* the log counts the whole direct group */
+done:
+    free(ing); free(lab); free(X); free(xr); free(Y); free(live); free(bsd); free(btau); free(bfit); free(lum);
+}
+
+static void lat_log(const lat_res_t *r)
+{
+    if (!r->ok) { logmsg("lat  no flash found yet (needs 1.5 s of picture with the flash in view)\n"); return; }
+    char b[640];
+    int o = snprintf(b, sizeof b, "lat  ref %.1f ms (%d blocks, fit %.2f)", r->c[0].tau * 1e3, r->c[0].nblk, r->c[0].fit);
+    for (int i = 1; i < r->n && o < (int)sizeof b; i++) {
+        const lat_cl_t *q = &r->c[i];
+        o += snprintf(b + o, sizeof b - o, " | %c %+.1f ms +-%.1f (%d blocks, fit %.2f, x %d-%d y %d-%d)",
+                      'A' + i - 1, q->dt * 1e3, q->spread * 1e3, q->nblk, q->fit,
+                      q->x0 * LAT_BX, (q->x1 + 1) * LAT_BX, 2 * q->y0 * LAT_BY, 2 * (q->y1 + 1) * LAT_BY);
+    }
+    logmsg("%s\n", b);
+}
+
+/* live: evaluate once a second while the test runs, at low priority */
+static void *lat_thr(void *arg)
+{
+    (void)arg;
+    setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 10);
+    long k = 0;
+    while (!quit && !g_stop) {
+        usleep(1000000);
+        if (!lat_on) { k = 0; continue; }
+        lat_res_t r;
+        lat_eval(&r);
+        if (!lat_on) continue;
+        pthread_mutex_lock(&latmx);
+        lat_res = r;
+        pthread_mutex_unlock(&latmx);
+        if (++k % LAT_EVERY == 0 && !C.quiet) lat_log(&r);
+    }
+    return NULL;
+}
+
+/* writes the flash sequence to the flash window's ffplay, one state per LAT_STEP */
+static void *lat_flash_thr(void *arg)
+{
+    (void)arg;
+    enum { SZ = 32 };
+    uint8_t img[SZ * SZ];
+    for (long k = 0; lat_frun; k++) {
+        double due = lat_t0 + k * LAT_STEP;
+        struct timespec ts = { (time_t)due, (long)((due - floor(due)) * 1e9) };
+        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL);
+        if (!lat_frun) break;
+        memset(img, lat_state(k) ? 255 : 0, sizeof img);
+        if (!write_full(lat_fd, img, sizeof img)) {
+            logmsg("lat  flash window closed: latency test off\n");
+            lat_on = 0;
+            break;
+        }
+    }
+    return NULL;
+}
+
+/* close the flash window: also after the user closed it (the flash thread then stopped by itself) */
+static void lat_flash_stop(void)
+{
+    if (lat_fd >= 0 || lat_pid > 0) { lat_frun = 0; pthread_join(lat_ft, NULL); }
+    if (lat_fd >= 0) { close(lat_fd); lat_fd = -1; }
+    if (lat_pid > 0) { kill(lat_pid, SIGTERM); waitpid(lat_pid, NULL, 0); lat_pid = 0; }
+}
+
+static void lat_set(int on)
+{
+    if (!on) {
+        int was = lat_on;
+        lat_on = 0;
+        lat_flash_stop();
+        if (was && !C.quiet && !lat_file) logmsg("lat  latency test off\n");
+        return;
+    }
+    lat_flash_stop();
+    pthread_mutex_lock(&latmx);
+    lat_nf = 0;
+    memset(&lat_res, 0, sizeof lat_res);
+    pthread_mutex_unlock(&latmx);
+    if (lat_file || !hdev) { lat_t0 = lat_t0_opt; lat_on = 1; return; }
+    int pfd[2];
+    if (pipe(pfd)) { logmsg("lat  pipe: %s\n", strerror(errno)); return; }
+    pid_t pid = fork();
+    if (pid == 0) {
+        dup2(pfd[0], 0);
+        int dn = open("/dev/null", O_WRONLY);
+        if (dn >= 0) dup2(dn, 1);                    /* stdout is the video pipe: keep ffplay off it */
+        for (int fd = 3; fd < 1024; fd++) close(fd); /* nor hold the recorders' pipes open */
+        execlp("ffplay", "ffplay", "-hide_banner", "-loglevel", "error", "-f", "rawvideo",
+               "-pixel_format", "gray", "-video_size", "32x32", "-framerate", "120",
+               "-fflags", "nobuffer", "-flags", "low_delay", "-framedrop", "-sync", "ext",
+               "-x", "480", "-y", "480", "-window_title", "fpvrx latency flash", "-autoexit", "-i", "-",
+               (char *)NULL);
+        _exit(127);
+    }
+    close(pfd[0]);
+    if (pid < 0) { close(pfd[1]); logmsg("lat  fork: %s\n", strerror(errno)); return; }
+    lat_pid = pid; lat_fd = pfd[1];
+    lat_t0 = mono_now() + 0.2;
+    lat_frun = 1;
+    pthread_create(&lat_ft, NULL, lat_flash_thr, NULL);
+    lat_on = 1;
+    if (!C.quiet)
+        logmsg("lat  latency test on: aim the camera at the flash window, our video window and the goggles' screen\n");
+}
+
 /* one column of the bottom stats table: name over value, as wide as the wider of the two */
-typedef struct { char name[12], val[20]; int w, warn; } stat_col_t;
+typedef struct { char name[16], val[24]; int w, warn; } stat_col_t;
 static void __attribute__((format(printf, 5, 6)))
 stat_col(stat_col_t *c, int *n, const char *name, int warn, const char *fmt, ...)
 {
@@ -1851,6 +2256,44 @@ static void stat_band(uint8_t *img, int W, int H, const stat_col_t *c, int nc, i
     }
 }
 
+/* latency test: a box on each copy of the flash found in the picture (REF = the direct view,
+   A, B, ... its copies by delay) and a band of their delays, stacked above the stats bands (yb) */
+static void draw_lat_osd(uint8_t *img, int W, int H, int yb)
+{
+    if (!lat_on) return;
+    lat_res_t r;
+    pthread_mutex_lock(&latmx);
+    r = lat_res;
+    pthread_mutex_unlock(&latmx);
+    for (int i = 0; i < r.n; i++) {
+        const lat_cl_t *q = &r.c[i];
+        int x0 = q->x0 * LAT_BX, x1 = (q->x1 + 1) * LAT_BX, y0 = 2 * q->y0 * LAT_BY, y1 = 2 * (q->y1 + 1) * LAT_BY;
+        uint8_t cr = i ? 60 : 255, cg = i ? 220 : 220, cb = i ? 255 : 40;
+        fill_rect(img, W, H, x0, y0, x1 - x0, 2, cr, cg, cb, 255);
+        fill_rect(img, W, H, x0, y1 - 2, x1 - x0, 2, cr, cg, cb, 255);
+        fill_rect(img, W, H, x0, y0, 2, y1 - y0, cr, cg, cb, 255);
+        fill_rect(img, W, H, x1 - 2, y0, 2, y1 - y0, cr, cg, cb, 255);
+        char lab[24];
+        if (i) snprintf(lab, sizeof lab, "%c %+.0fms", 'A' + i - 1, q->dt * 1e3);
+        else snprintf(lab, sizeof lab, "REF");
+        int ly = y0 >= FR.h + 2 ? y0 - FR.h - 2 : y1 + 2;
+        fill_rect(img, W, H, x0, ly, text_w(lab, &FR) + 4, FR.h + 2, 0, 0, 0, 150);
+        draw_text(img, W, H, x0 + 2, ly + 1, lab, &FR, cr, cg, cb);
+    }
+    stat_col_t c[LAT_NC + 2];
+    int nc = 0;
+    if (!r.ok) stat_col(c, &nc, "LATENCY TEST", 1, "looking for the flash");
+    else {
+        stat_col(c, &nc, "LATENCY TEST", 0, "%d found", r.n);
+        stat_col(c, &nc, "REF", 0, "%.0fms", r.c[0].tau * 1e3);   /* flash written -> decoded, direct */
+        for (int i = 1; i < r.n; i++) {
+            char nm[2] = { (char)('A' + i - 1), 0 };
+            stat_col(c, &nc, nm, 0, "%+.1fms", r.c[i].dt * 1e3);
+        }
+    }
+    stat_band(img, W, H, c, nc, yb - (2 * FR.h + 8));
+}
+
 /* top-left: channel + signal bars + level.  Bottom: a two-line table of receiver stats, and
    with g_stats 2 a second one above it with the sync tracker's state. */
 /* wall: the PC's clock when the frame's last line arrived over USB */
@@ -1874,6 +2317,7 @@ static void draw_rx_osd(uint8_t *img, int W, int H, double fps, double lat, doub
     draw_bars(img, W, H, bx, 12, FS.h - 4, rssi_bars(dbm));
     draw_text(img, W, H, bx + bw + 10, 11 + (FS.h - FT.h) / 2, lvl, &FT, 200, 205, 215);
 
+    draw_lat_osd(img, W, H, H - g_stats * (2 * FR.h + 8));
     if (!g_stats) return;
     /* Bottom: a two-line table, one column per measurement, the name (dim) over the value. Values
        that only matter when set (BB after 'b', OVF when not 0) are left out otherwise. */
@@ -2336,6 +2780,7 @@ static void *writer_thr(void *arg)
         const double tw0 = last_field;
 
         int p = f->parity ^ C.swap;
+        if (lat_on) lat_push(f);                      /* latency test: before noise reduction */
         if (C.tnr > 0) tnr_field(f->rgb, W, C.vlines, p, f->seq);
         if (C.weave == 0) {
             dfield_t t = dh[3]; dh[3] = dh[2]; dh[2] = dh[1]; dh[1] = dh[0]; dh[0] = t;
@@ -2711,6 +3156,7 @@ static void *dump_thr(void *arg)
         pthread_mutex_lock(&dmx);
         dumping = 1;
         long end = dpos, nb = end < DUMPN ? end : DUMPN;
+        double t_first = nb > 0 ? dtarr[(end - nb) % DUMPN] - BLK / C.fs : 0;   /* first sample's arrival */
         pthread_mutex_unlock(&dmx);
         FILE *fp = fopen(path, "wb");
         long ok = 0;
@@ -2733,6 +3179,9 @@ static void *dump_thr(void *arg)
                             "rms %.1f\nclip %.2e\nsnr_db %.1f\noffset_hz %.0f\nfields_per_s %.1f\nlocked %d\n",
                         ts, tag[why >= 1 && why <= 3 ? why : 1], cur_freq, C.fs, cur_amp, cur_lna, cur_vga, cur_bbf,
                         ct_rms, ct_clip, ct_snr, ct_off, ct_fps, sy_locked);
+                /* latency test running: when its sequence started, in seconds from the dump's first
+                   sample, so `fpvrx --lat-t0 X < dump` correlates against the same sequence */
+                if (lat_on && t_first > 0) fprintf(tf, "lat_t0 %.6f\n", lat_t0 - t_first);
                 fclose(tf);
             }
             logmsg("dump  saved %.1f s of raw IQ to %s  (LNA %d VGA %d rms %.0f SNR %.1f dB)\n",
@@ -2760,6 +3209,7 @@ static void *key_thr(void *arg)
     while (!g_stop && read(0, &c, 1) == 1) {
         if (c == 'd' || c == 'D' || c == '\n' || c == '\r') { if (dbuf) dump_req = 1; }
         else if (c == 's' || c == 'S') g_stats = (g_stats + 1) % 3;
+        else if ((c == 'l' || c == 'L') && hdev) lat_set(!lat_on);
         else if ((c == 'b' || c == 'B') && hdev) {
             /* A/B the baseband filter; ctl_thr keeps the average SNR of each setting */
             apply_bbf(cur_bbf > 17.5e6 ? 15e6 : 20e6);
@@ -3473,6 +3923,11 @@ static void usage(void)
         "  --taps N          video FIR taps, odd, <=127 (49; <=97 with the channel filter)\n"
         "  --chan-bw MHZ     channel filter before the FM detector, +-MHZ around the tuned frequency\n"
         "                    (5.5; fewer FM clicks on weak signals; 0 = off)\n"
+        "  --latency         latency test (key l): flash a second window in a known black/white\n"
+        "                    sequence and find its delayed copies in the picture; from a file,\n"
+        "                    log the copies' delays at the end (the sequence starts at t = 0)\n"
+        "  --lat-t0 S        from a file: the sequence started S seconds after its first sample\n"
+        "                    (a dump taken during a latency test has it in its .txt as lat_t0)\n"
         "  --workers N       demod threads (4)\n"
         "  --decoders N      colour decode threads (2)\n"
         "  --field-threads N extra threads that split each field's decode and each frame's\n"
@@ -3511,7 +3966,7 @@ int main(int argc, char **argv)
         { "rms-target", 1, 0, 37 }, { "scan", 0, 0, 38 }, { "bands", 1, 0, 39 }, { "scan-only", 0, 0, 40 },
         { "dump-dir", 1, 0, 41 }, { "rec-dir", 1, 0, 42 }, { "record", 0, 0, 43 },
         { "rec-codec", 1, 0, 44 }, { "rec-osd", 0, 0, 45 }, { "rec-mode", 1, 0, 46 },
-        { "bb-filter", 1, 0, 48 }, { "no-comb", 0, 0, 49 }, { "comb-core", 1, 0, 50 }, { "deint", 1, 0, 51 }, { "auto-rescan", 0, 0, 52 }, { "replay", 0, 0, 53 }, { "field-threads", 1, 0, 54 }, { "tnr", 1, 0, 55 }, { "chan-bw", 1, 0, 56 }, { 0, 0, 0, 0 } };
+        { "bb-filter", 1, 0, 48 }, { "no-comb", 0, 0, 49 }, { "comb-core", 1, 0, 50 }, { "deint", 1, 0, 51 }, { "auto-rescan", 0, 0, 52 }, { "replay", 0, 0, 53 }, { "field-threads", 1, 0, 54 }, { "tnr", 1, 0, 55 }, { "chan-bw", 1, 0, 56 }, { "latency", 0, 0, 57 }, { "lat-t0", 1, 0, 58 }, { 0, 0, 0, 0 } };
     int do_scan = 0, scan_only = 0;
     int o;
     for (int n = 0; n < SPL; n++) { C4[n] = c4[n & 3]; S4[n] = s4[n & 3]; }
@@ -3569,6 +4024,8 @@ int main(int argc, char **argv)
         case 50: C.core_k = (float)atof(optarg); break;
         case 55: C.tnr = fminf(0.9f, fmaxf(0.f, (float)atof(optarg))); break;
         case 56: C.chan_bw = atof(optarg) * 1e6; break;
+        case 57: lat_want = 1; break;
+        case 58: lat_want = 1; lat_t0_opt = atof(optarg); break;
         case 46:
             if (!strcmp(optarg, "clean") || !strcmp(optarg, "raw")) g_rec_mode = REC_CLEAN;
             else if (!strcmp(optarg, "stats")) g_rec_mode = REC_STATS;
@@ -3686,7 +4143,7 @@ int main(int argc, char **argv)
         }
         pthread_create(&kt2, NULL, key_thr, NULL);
         if (!C.quiet)
-            logmsg("keys here: [ ] channel, { } band, c rescan, a auto-rescan (%s), s stats (cycles: + sync, off), b filter 15/20 MHz, %sq quit%s\n",
+            logmsg("keys here: [ ] channel, { } band, c rescan, a auto-rescan (%s), s stats (cycles: + sync, off), l latency test, b filter 15/20 MHz, %sq quit%s\n",
                     g_auto_rescan ? "on" : "off", g_rec_dir ? "r record, " : "",
                     dbuf ? ", d or Enter = save the last 2 s of raw signal" : "");
     }
@@ -3696,6 +4153,10 @@ int main(int argc, char **argv)
     if (hdev) { pthread_t at; pthread_create(&at, NULL, agc_thr, NULL); }   /* level meter + AGC */
     if (hdev) { pthread_t cht; pthread_create(&cht, NULL, chan_thr, NULL); }   /* channel keys, auto-rescan */
     if (g_replay) { pthread_t rpt; pthread_create(&rpt, NULL, replay_thr, NULL); }
+    lat_init();
+    lat_file = !hdev;
+    if (hdev) { pthread_t lt; pthread_create(&lt, NULL, lat_thr, NULL); }   /* latency test ('l') */
+    if (lat_want && !scan_only) lat_set(1);
     pthread_create(&rd, NULL, reader_thr, NULL);
 
     struct timespec t0;
@@ -3749,6 +4210,11 @@ int main(int argc, char **argv)
         pthread_mutex_unlock(&slmx);
         pb = b; pf = f;
     }
+    if (lat_on && lat_file) {                     /* from a file: one result over the last ~4 s */
+        lat_res_t r;
+        lat_eval(&r);
+        lat_log(&r);
+    }
 
     pthread_mutex_lock(&mx);
     quit = 1;
@@ -3765,6 +4231,7 @@ int main(int argc, char **argv)
     }
     (void)rd; (void)sy; (void)wr; (void)ct;
     rec_shutdown();                               /* let ffmpeg finish the file */
+    lat_set(0);                                   /* close the flash window */
     pthread_mutex_lock(&slmx);
     rec_side_close();
     pthread_mutex_unlock(&slmx);

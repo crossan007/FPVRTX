@@ -12,7 +12,7 @@ HackRF One analog-FPV receiver: 5.8 GHz FM, NTSC. One C file (`fpvrx.c`), launch
 - `make test K=<group>` runs a subset. `FPVRX_BIN=<path> python3 -I tests/run.py` tests another build, useful to prove a check catches a regression.
 - **Test inputs:**
   - Real captures in `tests/data/` are git-ignored: `drone-good.iq` (strong), `drone-fading.iq` (fading). Raw dumps from `dumps/` can stand in.
-  - Synthetic signals come from `gen_test.py` (seeded) and are cached in `tests/data/gen/`.
+  - Synthetic signals come from `gen_test.py` and `gen_latency.py` (seeded) and are cached in `tests/data/gen/`.
 - The remaining compiler warning (`-Wformat-truncation` in `ui_row`) is known and harmless; the Makefile silences it.
 
 ## Hardware and environment facts
@@ -46,6 +46,7 @@ Pipeline: `rx_cb` → ring buffer → `reader_thr` → `worker_thr`/`demod` ×4 
 | `chan_thr` | channel/band stepping (`find_chan`, `retune` bumps `tune_gen` so `ctl_thr` starts afresh); `rescan_live`: pauses the reader (`rd_pause`), runs `scan_channels`, resumes; auto-rescan after 5 s without fields when `g_auto_rescan` (default off) |
 | recording side files | `rec_side_open`/`close`: `<base>.log` gets every `logmsg` line while recording, `<base>.csv` a row per second from main's status loop; closed when the last encoder finishes |
 | `dump_thr` | writes the rolling 2 s raw-IQ buffer (`dbuf`) |
+| latency test | `l` / `--latency`: `lat_flash_thr` feeds a second ffplay a black/white LFSR sequence (`lat_seq`, 1/30 s per state); `writer_thr` pushes each field's block means (`lat_push`, before TNR) into a ring; `lat_thr` (1 Hz, nice 10) correlates every block with the sequence at each delay (`lat_eval`, template exposure-averaged over a field, rows timed by line), clusters the fits; the direct view is the earliest cluster of 3+ blocks plus everything within 5 ms of it (room light, exposure pumping), boxed where the swing is strongest; copies are the other clusters, by delay after it. Timing copies against the direct view's observed waveform instead was tried: biased ~1 ms on the synthetic signal, because the patch's rows sample only a few ms of each field. From files the sequence starts at t = 0 and fields are timed by count; `gen_latency.py` makes the synthetic test signal |
 
 ## Things that bit us (keep them fixed)
 
@@ -77,6 +78,7 @@ Pipeline: `rx_cb` → ring buffer → `reader_thr` → `worker_thr`/`demod` ×4 
 | `FPVRX_DEBUG=1` | field line counts and parity |
 | `FPVRX_DEBUG=2` | per-line `T <time> <in_vsync>` |
 | `FPVRX_OSD=1` | the OSD when decoding files (`=2`: with the sync band, also live) |
+| `--latency` on a file | logs the flash copies' delays at the end (`lat  ref ... | A +35.0 ms ...`); with `FPVRX_OSD=1` the boxes show in snapshots. For a dump taken during a live test, `--lat-t0 <lat_t0 from its .txt>` (file mode times fields by sample position, `f->ts`) |
 | `--snap FILE --snap-frame N` | saves a frame as PPM |
 | `--null` | no video output |
 | `--replay` | decodes a capture from stdin in real time through the live path (paced into the ring in 256 KiB chunks, like libhackrf's USB transfers), so the `lag` stat works offline. A 2 s capture is too short for a report: `for i in 1 2 3 4 5 6 7 8; do cat f.iq; done \| FPVRX_TIMING=1 ./fpvrx --replay > /dev/null` |
