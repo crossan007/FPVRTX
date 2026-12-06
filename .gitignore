@@ -6,3 +6,5 @@ recordings/*
 tests/data/
 __pycache__/
 /wl/
+/libhackrf/hackrf.o
+/.blk

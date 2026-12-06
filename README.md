@@ -6,7 +6,7 @@ It's a single C program. The decoding work is spread over several CPU cores, so 
 
 ## What you need
 
-- **A HackRF One** with libhackrf installed (`sudo apt install libhackrf0 hackrf`). The `-dev` headers aren't needed.
+- **A HackRF One.** libhackrf is built in (`libhackrf/`, from HackRF 2026.01.3, with smaller USB transfers for less delay), so only libusb is needed: `sudo apt install libusb-1.0-0-dev` to build. The `hackrf` package's tools (`hackrf_info`) are handy but optional.
 - **A 5.8 GHz antenna, ideally circularly polarized, of the same handedness as the drone's antenna.**
   - FPV antennas often use **RP-SMA** connectors, but the HackRF has an **SMA** jack. The two screw together without the centre pins touching: you still get some signal, but it is weak and fades badly. Look inside both connectors: if both have a hole in the centre, you need an RP-SMA-to-SMA adapter.
 - **For display:** a Wayland desktop (the video window is fpvrx's own). Without Wayland, `ffplay` (`sudo apt install ffmpeg`).
@@ -83,7 +83,7 @@ REC_MODE=clean ./fpv.sh          # record only the clean file (default: clean + 
   |---|---|
   | SNR | video signal-to-noise ratio, measured on the sync pulses |
   | FPS | output frame rate (59.94 when locked) |
-  | LAG | time from a field's last line arriving over USB to the frame being handed to the display (about 9 ms). The rows above it went out earlier, in slices. |
+  | LAG | time from a field's last line arriving over USB to the frame being handed to the display (about 2 ms). The rows above it went out earlier, in slices. |
   | DISP | with fpvrx's window: from that hand-over to the frame being on screen, as the compositor reports it (15–28 ms windowed, ~2 ms fullscreen). The camera, VTX and monitor add their own delay. |
   | AMP, LNA, VGA | current gain settings. For a few seconds after locking AMP reads **GAIN SCAN** (yellow) while the receiver compares LNA settings; the other stats stay live meanwhile. If the signal fades during the comparison, it keeps the old gains and retries later. |
   | BB | the HackRF baseband filter in MHz (shown once `BBF`/`--bb-filter` is set or `b` pressed) |
@@ -159,9 +159,9 @@ HackRF ─USB─> ring buffer ─> reader ─> 4 demod workers ─> sync ─> co
           controller (1 Hz): frequency centring, gain scan    AGC (10 Hz): gain from the ADC level
 ```
 
-The receiver itself adds about 10 ms of delay to a field's last line (the `lag` stat): samples are processed a USB transfer (6.55 ms) at a time, and each field's colour decoding, noise reduction and deinterlacing are split across 4 extra threads (`--field-threads`). A field doesn't wait to be complete: sync, decoder and writer take it a USB transfer's worth of lines at a time, and the window shows each slice at once, so the top of the picture is on screen while its bottom is still on the air. On average a picture row is ready about 9 ms after its line arrives, against 18 ms when whole frames wait for their last line (`--no-slices`; the pictures are the same). `FPVRX_TIMING=1` shows where it goes.
+The receiver itself adds about 2 ms of delay to a field's last line (the `lag` stat): samples are processed a USB transfer (0.82 ms) at a time, and each field's colour decoding, noise reduction and deinterlacing are split across 4 extra threads (`--field-threads`). A field doesn't wait to be complete: sync, decoder and writer take it a USB transfer's worth of lines at a time, and the window shows each slice at once, so the top of the picture is on screen while its bottom is still on the air. On average a picture row reaches the window about 1.7 ms after its line arrives, against 18 ms when whole frames wait for their last line (`--no-slices`; the pictures are the same). Stock libhackrf moves 256 KiB (6.55 ms) per USB transfer, which made that 9 ms; the built-in copy uses 32 KiB (`make BLK_LOG2=17` builds the stock size; each halving costs some CPU). `FPVRX_TIMING=1` shows where it goes.
 
-1. **Demod** (per 131,072-sample block, one USB transfer from the HackRF, in parallel):
+1. **Demod** (per 16,384-sample block, one USB transfer from the HackRF, in parallel):
    - DC removal;
    - channel filter: a low-pass just wide enough for the transmitter, so the FM detector sees less noise. On a weak signal that means fewer sparkles and fewer dropped frames in fades. The width follows the measured deviation: ±5.5 MHz for a typical VTX, wider for a wider one, and off when the signal needs nearly the whole band (`--chan-bw 0` turns it off);
    - FM discriminator (fast `atan2` of consecutive samples);

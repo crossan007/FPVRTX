@@ -89,6 +89,8 @@ struct disp {
     struct wl_buffer *buf[NBUF], *black;
     uint8_t *px[NBUF];
     int busy[NBUF];                 /* attached, or being filled; cleared by the release event */
+    int dy0[NBUF], dy1[NBUF];       /* rows each buffer lacks: changed since it was last filled */
+    int cy0, cy1;                   /* rows changed since the last commit: its damage */
 
     struct xkb_context *xkb;
     struct xkb_keymap *xkm;
@@ -102,7 +104,7 @@ struct disp {
     clockid_t clk;
 
     /* DISP_GL: the toplevel is an EGL surface the window's size; no subsurface, no viewports */
-    int gl, gl_cur, gl_err;
+    int gl, gl_cur, gl_err, tex_ok;
     EGLDisplay edpy;
     EGLContext ectx;
     EGLConfig ecfg;
@@ -150,7 +152,9 @@ static int make_buffers(struct disp *d)
         d->px[i] = d->mem + i * one;
         d->buf[i] = wl_shm_pool_create_buffer(pool, (int32_t)(i * one), d->w, d->h, d->stride, d->fmt);
         wl_buffer_add_listener(d->buf[i], &buf_lis, &d->busy[i]);
+        d->dy0[i] = 0; d->dy1[i] = d->h;
     }
+    d->cy0 = 0; d->cy1 = d->h;
     uint32_t *bp = (uint32_t *)(d->mem + NBUF * one);
     *bp = 0xff000000u;
     d->black = wl_shm_pool_create_buffer(pool, (int32_t)(NBUF * one), 1, 1, 4, WL_SHM_FORMAT_XRGB8888);
@@ -493,7 +497,7 @@ static void add_feedback(struct disp *d, struct wl_surface *s, double tref)
     wp_presentation_feedback_add_listener(wp_presentation_feedback(d->pres, s), &fb_lis, r);
 }
 
-static int present_gl(struct disp *d, const uint8_t *rgb, double tref)
+static int present_gl(struct disp *d, const uint8_t *rgb, int y0, int y1, double tref)
 {
     pthread_mutex_lock(&d->mx);
     if (!d->configured) { d->st.dropped++; pthread_mutex_unlock(&d->mx); return 0; }
@@ -523,7 +527,10 @@ static int present_gl(struct disp *d, const uint8_t *rgb, double tref)
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
     glViewport((W - vw) / 2, (H - vh) / 2, vw, vh);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, d->w, d->h, GL_RGB, GL_UNSIGNED_BYTE, rgb);
+    if (!d->tex_ok) { y0 = 0; y1 = d->h; }            /* the texture holds nothing yet */
+    if (y1 > y0)       /* only the rows that changed: the texture keeps the rest */
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, y0, d->w, y1 - y0, GL_RGB, GL_UNSIGNED_BYTE, rgb + (size_t)y0 * d->w * 3);
+    d->tex_ok = 1;
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     pthread_mutex_lock(&d->mx);
     add_feedback(d, d->top, tref);
@@ -645,20 +652,36 @@ static void to_xrgb(uint32_t *restrict o, const uint8_t *restrict s, int n)
     for (int i = 0; i < n; i++) o[i] = 0xff000000u | (uint32_t)s[3 * i] << 16 | (uint32_t)s[3 * i + 1] << 8 | s[3 * i + 2];
 }
 
-int disp_present(disp_t *d, const uint8_t *rgb, double tref)
+int disp_present_rows(disp_t *d, const uint8_t *rgb, int y0, int y1, double tref)
 {
     if (d->dead) return -1;
-    if (d->gl) return present_gl(d, rgb, tref);
+    if (y0 < 0) y0 = 0;
+    if (y1 > d->h) y1 = d->h;
+    if (d->gl) {
+        /* a dropped picture's rows must go with the next one */
+        if (y1 > y0) { if (y0 < d->cy0) d->cy0 = y0; if (y1 > d->cy1) d->cy1 = y1; }
+        int r = present_gl(d, rgb, d->cy0, d->cy1, tref);
+        if (r == 1) { d->cy0 = d->h; d->cy1 = 0; }
+        return r;
+    }
     pthread_mutex_lock(&d->mx);
+    if (y1 > y0)
+        for (int k = 0; k < NBUF; k++) {
+            if (y0 < d->dy0[k]) d->dy0[k] = y0;
+            if (y1 > d->dy1[k]) d->dy1[k] = y1;
+        }
+    if (y1 > y0) { if (y0 < d->cy0) d->cy0 = y0; if (y1 > d->cy1) d->cy1 = y1; }
     int i = -1;
     if (d->configured)
         for (int k = 0; k < NBUF; k++) if (!d->busy[k]) { i = k; break; }
     if (i < 0) { d->st.dropped++; pthread_mutex_unlock(&d->mx); return 0; }
     d->busy[i] = 1;
+    const int fy0 = d->dy0[i], fy1 = d->dy1[i];
+    d->dy0[i] = d->h; d->dy1[i] = 0;
     pthread_mutex_unlock(&d->mx);
 
     const size_t rowb = (size_t)d->w * 3;
-    for (int y = 0; y < d->h; y++) {
+    for (int y = fy0; y < fy1; y++) {   /* the rows this buffer lacks; it holds the rest already */
         uint8_t *o = d->px[i] + (size_t)y * d->stride;
         if (d->fmt == WL_SHM_FORMAT_BGR888) memcpy(o, rgb + y * rowb, rowb);
         else to_xrgb((uint32_t *)o, rgb + y * rowb, d->w);
@@ -666,12 +689,18 @@ int disp_present(disp_t *d, const uint8_t *rgb, double tref)
 
     pthread_mutex_lock(&d->mx);
     wl_surface_attach(d->vid, d->buf[i], 0, 0);
-    wl_surface_damage_buffer(d->vid, 0, 0, d->w, d->h);
+    if (d->cy1 > d->cy0) wl_surface_damage_buffer(d->vid, 0, d->cy0, d->w, d->cy1 - d->cy0);
+    d->cy0 = d->h; d->cy1 = 0;
     add_feedback(d, d->vid, tref);
     wl_surface_commit(d->vid);
     pthread_mutex_unlock(&d->mx);
     wl_display_flush(d->dpy);
     return 1;
+}
+
+int disp_present(disp_t *d, const uint8_t *rgb, double tref)
+{
+    return disp_present_rows(d, rgb, 0, d->h, tref);
 }
 
 void disp_fullscreen(disp_t *d, int on)

@@ -26,6 +26,9 @@ disp_t *disp_open(const char *title, int w, int h, int win_h, int flags,
    With DISP_GL, always call it from the same thread (it holds the GL context).
    Returns 1 shown, 0 dropped (no free buffer, or the window isn't mapped yet), -1 window gone. */
 int disp_present(disp_t *d, const uint8_t *rgb, double tref);
+/* The same, saying that only rows y0..y1-1 changed since the last call: only those are copied and
+   damaged (the window's buffers keep the rest). */
+int disp_present_rows(disp_t *d, const uint8_t *rgb, int y0, int y1, double tref);
 
 void disp_fullscreen(disp_t *d, int on);    /* 1 on, 0 off, -1 toggle */
 

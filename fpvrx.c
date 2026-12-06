@@ -40,12 +40,19 @@
 #include <unistd.h>
 
 #include "display.h"
+#include "hackrf.h"         /* libhackrf, built in from libhackrf/ (see the Makefile) */
 
-#define BLK    (1 << 17)   /* complex samples per block: one libhackrf USB transfer (256 KiB,
-                               6.55 ms). Smaller blocks cut the lag; below a transfer they gain
-                               little, because the samples arrive a transfer at a time. */
+#ifndef BLK_LOG2
+#define BLK_LOG2 14
+#endif
+#define BLK    (1 << BLK_LOG2)  /* complex samples per block: one libhackrf USB transfer (2^14:
+                                   32 KiB, 0.82 ms). The block is the unit every stage works in, so
+                                   it sets the lag; smaller than a transfer gains little, because the
+                                   samples arrive a transfer at a time. */
+#define BLKX   (1 << (17 - BLK_LOG2))   /* blocks per 2^17 samples: counts in blocks scale by it */
+#define PW     (1 << 17)        /* samples polarity detection and the hunt's levels look at */
 #define HIST   128         /* history samples prepended to each block   */
-#define NSLOT  48          /* block ring size                           */
+#define NSLOT  (48 * BLKX) /* block ring size                           */
 #define SPL    910         /* samples per line at 4*fsc (NTSC)          */
 #define FLINES 300         /* max lines stored per field                */
 #define NFIELD 8           /* field ring size                           */
@@ -78,34 +85,6 @@ static cfg_t C = {
     .center_ire = 40, .rms_target = 40, .deadband = 150e3,
     .bbf = 0,
 };
-
-/* ------------------------------------------------------------------ */
-/* libhackrf (public API, declared here so no -dev package is needed)  */
-
-typedef struct hackrf_device hackrf_device;
-typedef struct {
-    hackrf_device *device;
-    uint8_t *buffer;
-    int buffer_length;
-    int valid_length;
-    void *rx_ctx;
-    void *tx_ctx;
-} hackrf_transfer;
-typedef int (*hackrf_sample_block_cb_fn)(hackrf_transfer *);
-extern int hackrf_init(void);
-extern int hackrf_exit(void);
-extern int hackrf_open(hackrf_device **);
-extern int hackrf_close(hackrf_device *);
-extern int hackrf_set_sample_rate(hackrf_device *, double);
-extern int hackrf_set_baseband_filter_bandwidth(hackrf_device *, uint32_t);
-extern uint32_t hackrf_compute_baseband_filter_bw(uint32_t);
-extern int hackrf_set_freq(hackrf_device *, uint64_t);
-extern int hackrf_set_amp_enable(hackrf_device *, uint8_t);
-extern int hackrf_set_lna_gain(hackrf_device *, uint32_t);
-extern int hackrf_set_vga_gain(hackrf_device *, uint32_t);
-extern int hackrf_start_rx(hackrf_device *, hackrf_sample_block_cb_fn, void *);
-extern int hackrf_stop_rx(hackrf_device *);
-extern const char *hackrf_error_name(int);
 
 static hackrf_device *hdev = NULL;
 static volatile sig_atomic_t g_stop = 0;
@@ -229,7 +208,8 @@ static int g_timing = 0;    /* FPVRX_TIMING=1: per-stage latency breakdown on st
 static float fir[HIST];
 #define CHT 31              /* channel filter taps */
 #define CH_MARGIN 3.0e6     /* cutoff above the peak deviation (video sidebands) */
-#define CH_HOLD 300         /* blocks (~2 s) a narrower cutoff must hold before it applies */
+#define CH_LINES 100        /* lines per deviation measurement (~6.4 ms) */
+#define CH_HOLD 300         /* measurements (~2 s) a narrower cutoff must hold before it applies */
 /* The channel filter's cutoff, set by sync_thr from the measured deviation: ch_new applies from
    block ch_seq on, ch_old before it. ch_seq is always a block no worker can have taken yet, so
    which block gets which filter doesn't depend on thread timing. Guarded by mx. */
@@ -399,7 +379,7 @@ static volatile double g_usb_short = 0;    /* > 0: the sample rate arriving over
 static long fa_pwr = 0, fa_n = 0, fa_clip = 0;
 static long usb_n = 0;              /* samples received over USB since the start (rmx) */
 /* arrival log: ring position after each USB transfer, and when it came (guarded by rmx) */
-#define TQN 2048
+#define TQN (2048 * BLKX)
 static struct { size_t end; double t; } tq[TQN];
 static long tqn = 0;
 
@@ -439,11 +419,11 @@ static int rx_cb(hackrf_transfer *t)
 }
 
 /* --replay: a capture from stdin fed to the ring at 20 MS/s in USB-transfer-sized chunks
-   (libhackrf's 256 KiB), so the live path, its timing and the lag stat can be measured offline */
+   (one block), so the live path, its timing and the lag stat can be measured offline */
 static void *replay_thr(void *arg)
 {
     (void)arg;
-    enum { CH = 262144 };
+    enum { CH = BLK * 2 };
     static uint8_t buf[CH];
     double t0 = mono_now();
     for (long k = 0; !quit && !g_stop; k++) {
@@ -504,7 +484,7 @@ static int ring_read(void *buf, size_t n)
 }
 
 /* rolling copy of the last ~2 s of raw IQ, written to disk on request (--dump-dir) */
-#define DUMPN 320                       /* blocks: 320 * 2^17 samples = 2.1 s at 20 MS/s */
+#define DUMPN (320 * BLKX)              /* blocks: 320 * 2^17 samples = 2.1 s at 20 MS/s */
 static int8_t *dbuf = NULL;
 static double dtarr[DUMPN];             /* each dumped block's arrival time */
 static long dpos = 0;
@@ -515,7 +495,7 @@ static pthread_mutex_t dmx = PTHREAD_MUTEX_INITIALIZER;
    decoded again offline from the same samples (a 2 s dump can't show what came before it).
    40 MB/s. A queue between the reader and the disk keeps a slow write from stalling the reader;
    blocks it can't take are counted, not waited for. */
-#define CAPN 128                        /* queued blocks: 32 MB, 0.8 s */
+#define CAPN (128 * BLKX)               /* queued blocks: 32 MB, 0.8 s */
 static const char *cap_path = NULL;
 static FILE *cap_f = NULL;
 static int8_t *cap_buf = NULL;
@@ -918,6 +898,11 @@ static void *sync_thr(void *arg)
     double oe[8] = { 0 }, ev = 0;
     int vrun = 0;
     double ch_pk = -1;          /* smoothed peak deviation, Hz (-1 = not measured yet) */
+    double cm_tip = 0, cm_blank = 0; long cm_n = 0;   /* levels gathered for the next measurement */
+    /* unlocked: polarity tries and the hunt's levels each look at PW samples, so once per PW
+       samples is enough; per (smaller) block they cost more than real time on noise */
+    long pol_at = -PW, pct_at = -1;
+    float hp1 = 0, hp50 = 0, hp99 = 0;
     int ch_set = 0, ch_hold = 0;    /* cutoff chosen yet; blocks the narrower cutoff has held */
     const double W = 1.5e-6 * C.fs;
     field_t *cf = acquire_field(0);
@@ -939,7 +924,7 @@ static void *sync_thr(void *arg)
         if (!s) break;
 
         /* compact the accumulator, keeping what the line tracker still needs */
-        long keep = locked ? (long)floor(t) - 64 : acc_base + acc_len - (long)(3 * Lin);
+        long keep = locked ? (long)floor(t) - 64 : acc_base + acc_len - (long)fmax(3 * Lin, PW);
         if (acc_len + BLK > ACAP) keep = acc_base + acc_len + BLK - ACAP;
         if (keep > acc_base) {
             long d = keep - acc_base;
@@ -968,9 +953,13 @@ static void *sync_thr(void *arg)
             pthread_mutex_unlock(&mmx);
             /* channel filter cutoff from the deviation: the larger of the sync tip and peak white
                (100 IRE = blank + 2.5 x (blank - tip)), both relative to the LO, so an off-centre
-               carrier widens it too. Measured over a block's lines and smoothed (~10 blocks). */
-            if (C.chan_bw > 0 && locked && lm.lvln >= 50) {
-                double tp = lm.tip / lm.lvln, bl = lm.blank / lm.lvln, sp = bl - tp;
+               carrier widens it too. Measured over CH_LINES lines (whatever the block size) and
+               smoothed (~10 measurements). */
+            if (locked) { cm_tip += lm.tip; cm_blank += lm.blank; cm_n += lm.lvln; }
+            else cm_tip = cm_blank = cm_n = 0;
+            if (C.chan_bw > 0 && cm_n >= CH_LINES) {
+                double tp = cm_tip / cm_n, bl = cm_blank / cm_n, sp = bl - tp;
+                cm_tip = cm_blank = cm_n = 0;
                 if (sp > 0) {
                     double pk = fmax(fabs(tp), fabs(bl + 2.5 * sp)) * C.fs / (2 * M_PI);
                     ch_pk = ch_pk < 0 ? pk : ch_pk + 0.1 * (pk - ch_pk);
@@ -978,7 +967,7 @@ static void *sync_thr(void *arg)
                     double want = round(fmax(C.chan_bw, ch_pk + CH_MARGIN) / 0.25e6) * 0.25e6;
                     if (want > 8e6) want = 0;
                     /* Widen (or switch off) at once: too narrow a filter cuts the signal. Narrow
-                       (or switch on) only once the narrower setting has held for CH_HOLD blocks,
+                       (or switch on) only once the narrower setting has held for CH_HOLD measurements,
                        so the cutoff doesn't flip with the carrier's drift in fades. The first
                        setting after lock applies at once. */
                     double was = -1;
@@ -1012,17 +1001,20 @@ static void *sync_thr(void *arg)
 
         long end = acc_base + acc_len;
         if (pol == 0) {
-            if (acc_len < BLK) continue;
-            detect_polarity(end - BLK, end);
+            if (acc_len < PW || end - pol_at < PW) continue;
+            pol_at = end;
+            detect_polarity(end - PW, end);
             sy_pol = (int)pol;
-            hunt_from = end - BLK;
+            hunt_from = end - PW;
             if (pol == 0) continue;
         }
 
         if (!locked) {
-            float p1, p50, p99;
-            percentiles(end - BLK, end, &p1, &p50, &p99);
-            float ptip = pol > 0 ? p1 : -p99, pmed = pol * p50;
+            if (pct_at < 0 || end - pct_at >= PW) {
+                percentiles(end - (acc_len < PW ? acc_len : PW), end, &hp1, &hp50, &hp99);
+                pct_at = end;
+            }
+            float ptip = pol > 0 ? hp1 : -hp99, pmed = pol * hp50;
             float thr = (ptip + pmed) / 2;
             long from = (long)hunt_from;
             if (from < acc_base + 2) from = acc_base + 2;
@@ -1030,6 +1022,7 @@ static void *sync_thr(void *arg)
             double x = (to > from) ? hunt(from, to, thr) : -1;
             if (x < 0) { hunt_from = to; continue; }
             locked = 1; miss = 0; t = x; L = Lin;
+            pct_at = -1;                /* fresh levels for the next hunt */
             tip = mean_range(t, 0.6, 4.0);
             blank = mean_range(t, 5.0, 9.0);
             st_relock++;
@@ -1594,16 +1587,21 @@ static const font_t FR = { FONT_ROW_W, FONT_ROW_H, &font_row[0][0] };
 static const font_t FS = { FONT_S_W, FONT_S_H, &font_s[0][0] };
 static const font_t FL = { FONT_L_W, FONT_L_H, &font_l[0][0] };
 
+/* rows the drawing below may touch: the writer draws the OSD over one slice's rows at a time */
+static __thread int clip_y0 = 0, clip_y1 = 1 << 30;
+
 static void draw_text(uint8_t *img, int W, int H, int x, int y, const char *s, const font_t *f,
                       uint8_t r, uint8_t g, uint8_t b)
 {
+    const int ylo = clip_y0 > 0 ? clip_y0 : 0, yhi = clip_y1 < H ? clip_y1 : H;
+    if (y >= yhi || y + f->h <= ylo) return;
     for (; *s; s++, x += f->w) {
         int c = (unsigned char)*s;
         if (c < 32 || c > 126) c = '?';
         const unsigned char *gl = f->data + (size_t)(c - 32) * f->w * f->h;
         for (int j = 0; j < f->h; j++) {
             int yy = y + j;
-            if (yy < 0 || yy >= H) continue;
+            if (yy < ylo || yy >= yhi) continue;
             for (int i = 0; i < f->w; i++) {
                 int xx = x + i, a = gl[j * f->w + i];
                 if (xx < 0 || xx >= W || !a) continue;
@@ -1619,7 +1617,8 @@ static void draw_text(uint8_t *img, int W, int H, int x, int y, const char *s, c
 static void fill_rect(uint8_t *img, int W, int H, int x, int y, int w, int h,
                       uint8_t r, uint8_t g, uint8_t b, int alpha)
 {
-    for (int yy = y < 0 ? 0 : y; yy < y + h && yy < H; yy++)
+    const int ylo = clip_y0 > 0 ? clip_y0 : 0, yhi = clip_y1 < H ? clip_y1 : H;
+    for (int yy = y < ylo ? ylo : y; yy < y + h && yy < yhi; yy++)
         for (int xx = x < 0 ? 0 : x; xx < x + w && xx < W; xx++) {
             uint8_t *p = img + ((size_t)yy * W + xx) * 3;
             p[0] = (uint8_t)((p[0] * (255 - alpha) + r * alpha) / 255);
@@ -3068,12 +3067,13 @@ static void tnr_end(void)
 }
 
 /* a finished frame to the window, or to stdout; with --tee to both (`fpvrx --window --tee | ffplay`
-   shows both, for an A/B with the latency test); 0 = the reader of stdout has gone */
+   shows both, for an A/B with the latency test); rows above y0 are as last shown in the window;
+   0 = the reader of stdout has gone */
 static int g_tee = 0;
-static int out_frame(const uint8_t *frame, size_t n, double tref)
+static int out_frame(const uint8_t *frame, size_t n, int y0, double tref)
 {
     if (g_disp) {
-        disp_present(g_disp, frame, tref);
+        disp_present_rows(g_disp, frame, y0, C.vlines * 2, tref);
         if (!g_tee) return 1;
     }
     return C.nulout || write_full(1, frame, n);
@@ -3084,9 +3084,20 @@ static int out_frame(const uint8_t *frame, size_t n, double tref)
    are shown in the window straight away (stdout and the recorders get whole frames). The top of
    the picture is then on screen up to a field (~17 ms) before the bottom has even arrived: on
    average half a field sooner than waiting for the whole frame. A row's pixels don't depend on
-   the slicing (--no-slices gives the same bytes). The OSD is drawn over a copy of the whole frame
-   for each slice, and only the slice's rows are taken from it, as its panels are translucent. */
-#define SLICE_MIN 32            /* frame rows: fewer wait for the next slice */
+   the slicing (--no-slices gives the same bytes). The OSD is drawn clipped to each slice's rows
+   (clip_y0/1): its panels are translucent, so rows must not be drawn over twice. */
+#define SLICE_MIN 16            /* frame rows: fewer wait for the next slice. Below a block's rows
+                                   (~26 at 2^14), so each block's rows go out at once (32 held every
+                                   other block back: 2.2 ms to the window instead of 1.7) */
+
+/* FPVRX_TIMING: add up how long frame rows a..b-1 have waited at time t since their (lower)
+   line's USB arrival: the newest line, fav - 1, arrived at ftarr, the ones above a line apart */
+static void row_ages(double *sum, long *n, int a, int b, double t, double ftarr, int fav)
+{
+    const double Hl = Lin / C.fs;
+    for (int r = a; r < b; r++) *sum += t - (ftarr - (fav - 1 - (C.vstart + (r + 1) / 2)) * Hl);
+    *n += b > a ? b - a : 0;
+}
 
 static void *writer_thr(void *arg)
 {
@@ -3110,6 +3121,8 @@ static void *writer_thr(void *arg)
     field_t *f = NULL;
     int seen = 0, nh = 0, rshown = 0, p = 0, lat_f = 0, rmeas = 0;
     double rage_sum = 0; long rage_n = 0;              /* FPVRX_TIMING: rows' age when final */
+    double rshow_sum = 0; long rshow_n = 0;            /* ... and when handed to the window */
+    double sl_osd = 0, sl_pres = 0; long sl_n = 0;     /* FPVRX_TIMING: slices shown before a frame's last */
     for (;;) {
         field_t *g = NULL;
         int R = 0, fin = 0, stop = 0, fav = 0;
@@ -3158,7 +3171,7 @@ static void *writer_thr(void *arg)
             last_status = now;
             render_status(out, W, H, &u);
             draw_usb_warn(out, W, H, H * 3 / 4);       /* below the status screen's channel row */
-            if (!out_frame(out, fsz, 0)) {
+            if (!out_frame(out, fsz, 0, 0)) {
                 pthread_mutex_lock(&mx); quit = 1; wake(); pthread_mutex_unlock(&mx);
                 break;
             }
@@ -3204,15 +3217,8 @@ static void *writer_thr(void *arg)
                                  next, R, nk, rfin, fin ? " (complete)" : "");
         if (g_slice_step) { pthread_mutex_lock(&mx); wr_seq = f->seq; wr_rows = R; wake(); pthread_mutex_unlock(&mx); }
         const double tdei = g_timing ? mono_now() : 0;
-        if (g_timing && ftarr > 0 && rfin > rmeas) {
-            /* how long each frame row waited, from its (lower) line's USB arrival until final here:
-               the newest line arrived at ftarr, the ones above a line period apart */
-            const double Hl = Lin / C.fs;
-            for (int r = rmeas; r < rfin; r++) {
-                int ln = C.vstart + (r + 1) / 2;
-                rage_sum += tdei - (ftarr - (fav - 1 - ln) * Hl);
-            }
-            rage_n += rfin - rmeas;
+        if (g_timing && ftarr > 0 && rfin > rmeas) {   /* how long each frame row waited until final */
+            row_ages(&rage_sum, &rage_n, rmeas, rfin, tdei, ftarr, fav);
             rmeas = rfin;
         }
         const double fst[8] = { f->tarr, f->t_blk, f->t_rd, f->t_d0, f->t_d1, f->t_emit, f->t_c0, f->t_c1 };
@@ -3233,24 +3239,36 @@ static void *writer_thr(void *arg)
         /* a slice to the window when there's enough of it; the rest of the field with the last one */
         if (!fin && !((g_disp || g_slice_step) && rfin - rshown >= SLICE_MIN)) continue;
         const int osd_on = g_live || osd_env;
-        const uint8_t *src = frame;
+        const double tsl = g_timing ? mono_now() : 0;
+        const int r0 = rshown;                      /* rows r0..rfin-1 are new in out */
+        memcpy(out + (size_t)rshown * rowb, frame + (size_t)rshown * rowb, (size_t)(rfin - rshown) * rowb);
         if (osd_on) {
-            memcpy(osd, frame, fsz);
-            draw_rx_osd(osd, W, H, fps, lat, ftarr > 0 ? ftarr + (wall_now() - mono_now()) : wall_now());
-            if (fin) rec_push(&RS[1], osd, !g_live);  /* stats: with the receiver overlays */
-            draw_rec_ind(osd, W, H);
-            src = osd;
+            const double wall = ftarr > 0 ? ftarr + (wall_now() - mono_now()) : wall_now();
+            if (fin && RS[1].running) {             /* stats: the whole frame with the receiver overlays */
+                memcpy(osd, frame, fsz);
+                draw_rx_osd(osd, W, H, fps, lat, wall);
+                rec_push(&RS[1], osd, !g_live);
+            }
+            clip_y0 = rshown; clip_y1 = rfin;       /* the OSD over this slice's rows only */
+            draw_rx_osd(out, W, H, fps, lat, wall);
+            draw_rec_ind(out, W, H);
+            clip_y0 = 0; clip_y1 = 1 << 30;
         } else if (fin) rec_push(&RS[1], frame, !g_live);
-        memcpy(out + (size_t)rshown * rowb, src + (size_t)rshown * rowb, (size_t)(rfin - rshown) * rowb);
         rshown = rfin;
         if (!fin) {
-            if (g_disp) disp_present(g_disp, out, ftarr);
+            const double tp = g_timing ? mono_now() : 0;
+            if (g_disp) disp_present_rows(g_disp, out, r0, rfin, ftarr);
+            if (g_timing) {
+                const double te = mono_now();
+                sl_osd += tp - tsl; sl_pres += te - tp; sl_n++;
+                if (ftarr > 0) row_ages(&rshow_sum, &rshow_n, r0, rfin, te, ftarr, fav);
+            }
             continue;
         }
         const double tosd = g_timing ? mono_now() : 0;
 
         if (C.snap && nout == C.snap_frame) write_ppm(C.snap, out, W, H);
-        if (!out_frame(out, fsz, ftarr)) {
+        if (!out_frame(out, fsz, r0, ftarr)) {
             pthread_mutex_lock(&mx);
             quit = 1;
             wake();
@@ -3258,6 +3276,7 @@ static void *writer_thr(void *arg)
             break;
         }
         nout++;
+        if (g_timing && g_disp && ftarr > 0) row_ages(&rshow_sum, &rshow_n, r0, H, mono_now(), ftarr, fav);
         /* frame rate, and how far behind live the frame was when handed to the display:
            USB arrival of its last line -> committed to the window, or written to the pipe
            (the window's own share is the DISP stat; ffplay's isn't known) */
@@ -3289,6 +3308,12 @@ static void *writer_thr(void *arg)
                 if (rage_n) logmsg("timing: picture rows final %.1f ms after their line's USB arrival, on average (%s)\n",
                                    rage_sum / rage_n * 1e3, g_slices ? "in slices" : "whole frames");
                 rage_sum = 0; rage_n = 0;
+                if (rshow_n) logmsg("timing: picture rows handed to the window %.1f ms after their line's USB arrival, on average\n",
+                                    rshow_sum / rshow_n * 1e3);
+                rshow_sum = 0; rshow_n = 0;
+                if (sl_n) logmsg("timing: %.1f slices shown per frame before its last; each: OSD %.2f ms, present %.2f ms\n",
+                                 (double)sl_n / cnt, sl_osd / sl_n * 1e3, sl_pres / sl_n * 1e3);
+                sl_osd = sl_pres = 0; sl_n = 0;
                 if (g_disp) {               /* the compositor's side: committed -> on screen */
                     static disp_stats_t p0;
                     disp_stats_t ds;
@@ -3884,8 +3909,11 @@ static int open_hackrf(void)
     r = hackrf_start_rx(hdev, rx_cb, NULL);
     if (r) { logmsg("hackrf_start_rx: %s\n", hackrf_error_name(r)); return 0; }
     if (!C.quiet)
-        logmsg("HackRF open, amp %d, LNA %d, VGA %d, auto-freq %s, auto-gain %s\n",
-                C.amp, cur_lna, cur_vga, C.auto_freq ? "on" : "off", C.auto_gain ? "on" : "off");
+        logmsg("HackRF open, amp %d, LNA %d, VGA %d, auto-freq %s, auto-gain %s, USB transfers %zu KiB x %u\n",
+                C.amp, cur_lna, cur_vga, C.auto_freq ? "on" : "off", C.auto_gain ? "on" : "off",
+                hackrf_get_transfer_buffer_size(hdev) / 1024, hackrf_get_transfer_queue_depth(hdev));
+    if (hackrf_get_transfer_buffer_size(hdev) != (size_t)BLK * 2)
+        logmsg("warning: USB transfers aren't one block (%d KiB): built with a different BLK_LOG2?\n", BLK * 2 / 1024);
     return 1;
 }
 
