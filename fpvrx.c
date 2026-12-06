@@ -1,0 +1,1783 @@
+/*
+ * fpvrx - multi-core receiver/renderer for analog FPV video (FM, NTSC).
+ *
+ *   fpvrx --hackrf 5916.3 [options] | ffplay -f rawvideo ...      (live, auto-tuning)
+ *   fpvrx [options] < capture.iq | ...                             (file / pipe)
+ *
+ * Input : a HackRF opened directly through libhackrf (with automatic frequency
+ *         centring and gain control while streaming), or interleaved signed
+ *         8-bit IQ on stdin (hackrf_transfer format).
+ * Output: rgb24 frames on stdout, one per field (59.94/s), size width x 2*vlines.
+ * Stats : once a second on stderr.
+ *
+ * Pipeline (each stage on its own thread(s)):
+ *   reader  -> N demod workers (FM discriminator + video low-pass, block-parallel)
+ *           -> sync (h/v sync, AGC, line-locked resampling to 4*fsc = 910 samples/line)
+ *           -> M decoders (NTSC colour decode, field-parallel)
+ *           -> writer (field -> frame composition, stdout)
+ */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <getopt.h>
+#include <math.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#define BLK    (1 << 18)   /* complex samples per block                 */
+#define HIST   128         /* history samples prepended to each block   */
+#define NSLOT  24          /* block ring size                           */
+#define SPL    910         /* samples per line at 4*fsc (NTSC)          */
+#define FLINES 300         /* max lines stored per field                */
+#define NFIELD 8           /* field ring size                           */
+#define ACAP   (BLK * 4)   /* sync-stage accumulator capacity           */
+
+static const double FSC = 315e6 / 88.0; /* NTSC colour subcarrier */
+
+typedef struct {
+    double fs, vid_bw, sat, black, white, tint;
+    int taps, workers, decoders, invert, colour, vstart, vlines, hstart, width;
+    int weave, chroma_avg, swap, nulout, snap_frame, quiet;
+    const char *snap;
+    /* live HackRF */
+    double freq;          /* Hz; 0 = read stdin */
+    int lna, vga, amp, auto_freq, auto_gain;
+    double center_ire, rms_target, deadband;
+} cfg_t;
+
+static cfg_t C = {
+    .fs = 20e6, .vid_bw = 4.6e6, .sat = 1.0, .black = 7.5, .white = 100.0, .tint = 0,
+    .taps = 49, .workers = 4, .decoders = 2, .invert = -1, .colour = 1,
+    .vstart = 20, .vlines = 240, .hstart = 148, .width = 740,
+    .weave = 0, .chroma_avg = 1, .swap = 0, .nulout = 0, .snap_frame = -1, .quiet = 0,
+    .snap = NULL,
+    .freq = 0, .lna = 32, .vga = 30, .amp = 1, .auto_freq = 1, .auto_gain = 1,
+    .center_ire = 40, .rms_target = 40, .deadband = 150e3,
+};
+
+/* ------------------------------------------------------------------ */
+/* libhackrf (public API, declared here so no -dev package is needed)  */
+
+typedef struct hackrf_device hackrf_device;
+typedef struct {
+    hackrf_device *device;
+    uint8_t *buffer;
+    int buffer_length;
+    int valid_length;
+    void *rx_ctx;
+    void *tx_ctx;
+} hackrf_transfer;
+typedef int (*hackrf_sample_block_cb_fn)(hackrf_transfer *);
+extern int hackrf_init(void);
+extern int hackrf_exit(void);
+extern int hackrf_open(hackrf_device **);
+extern int hackrf_close(hackrf_device *);
+extern int hackrf_set_sample_rate(hackrf_device *, double);
+extern int hackrf_set_baseband_filter_bandwidth(hackrf_device *, uint32_t);
+extern uint32_t hackrf_compute_baseband_filter_bw(uint32_t);
+extern int hackrf_set_freq(hackrf_device *, uint64_t);
+extern int hackrf_set_amp_enable(hackrf_device *, uint8_t);
+extern int hackrf_set_lna_gain(hackrf_device *, uint32_t);
+extern int hackrf_set_vga_gain(hackrf_device *, uint32_t);
+extern int hackrf_start_rx(hackrf_device *, hackrf_sample_block_cb_fn, void *);
+extern int hackrf_stop_rx(hackrf_device *);
+extern const char *hackrf_error_name(int);
+
+static hackrf_device *hdev = NULL;
+static volatile sig_atomic_t g_stop = 0;
+
+enum { S_FREE, S_FILLED, S_BUSY, S_DONE, S_DECODING, S_DECODED };
+
+typedef struct {
+    int8_t raw[(BLK + HIST) * 2];
+    float out[BLK];
+    double pwr;    /* sum |z|^2 over the block's new samples */
+    long clip;     /* samples at the ADC rails */
+    long seq;
+    int state;
+} slot_t;
+
+/* measurements for the auto-tuner, accumulated by the pipeline, drained by the controller */
+#define HICAP 65536
+typedef struct {
+    double pwr; long nsamp, clip;          /* IQ level */
+    double vsum; long vn;                  /* mean discriminator output (raw) */
+    double tipvar; long tipn;              /* noise on the sync tip (polarised units^2) */
+    double tip, blank; long lvln;          /* levels (polarised units) */
+    long lines;
+} meas_t;
+static meas_t M;
+static pthread_mutex_t mmx = PTHREAD_MUTEX_INITIALIZER;
+
+typedef struct {
+    float v[FLINES][SPL];
+    uint8_t *rgb;
+    int parity, nlines, state;
+    long seq;
+} field_t;
+
+static slot_t *slots;
+static field_t *fields;
+static pthread_mutex_t mx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+static long blocks_read = 0, next_work = 0;
+static int eof_in = 0, sync_done = 0, decoders_alive = 0, writer_done = 0, quit = 0;
+static float fir[HIST];
+
+/* stats (approximate; read racily by the stats loop) */
+static volatile long st_blocks = 0, st_fields = 0, st_fdrop = 0, st_relock = 0, st_rwait = 0;
+static volatile double st_burst = 0, st_burst_n = 0;
+static volatile double sy_L = 0, sy_tip = 0, sy_blank = 0;
+static volatile int sy_locked = 0, sy_pol = 0;
+
+static void wake(void) { pthread_cond_broadcast(&cv); }
+
+/* ------------------------------------------------------------------ */
+/* DSP helpers                                                         */
+
+static inline float fatan2(float y, float x)
+{
+    float ax = fabsf(x), ay = fabsf(y);
+    float mn = fminf(ax, ay), mxv = fmaxf(ax, ay);
+    float a = mn / (mxv + 1e-30f);
+    float s = a * a;
+    float r = ((-0.0464964749f * s + 0.15931422f) * s - 0.327622764f) * s * a + a;
+    r = (ay > ax) ? 1.57079637f - r : r;
+    r = (x < 0) ? 3.14159274f - r : r;
+    return (y < 0) ? -r : r;
+}
+
+static void design_fir(void)
+{
+    int T = C.taps, M = (T - 1) / 2;
+    double fc = C.vid_bw / C.fs, sum = 0;
+    for (int j = 0; j < T; j++) {
+        double n = j - M;
+        double s = (n == 0) ? 2 * fc : sin(2 * M_PI * fc * n) / (M_PI * n);
+        double w = 0.42 - 0.5 * cos(2 * M_PI * j / (T - 1)) + 0.08 * cos(4 * M_PI * j / (T - 1));
+        fir[j] = (float)(s * w);
+        sum += fir[j];
+    }
+    for (int j = 0; j < T; j++) fir[j] = (float)(fir[j] / sum);
+}
+
+/* FM discriminator + DC removal + video low-pass for one block. */
+static void demod(slot_t *s, float *I, float *Q, float *ph)
+{
+    const int N = BLK + HIST;
+    const int8_t *r = s->raw;
+    long si = 0, sq = 0, pw = 0, cl = 0;
+    for (int i = 0; i < N; i++) { si += r[2 * i]; sq += r[2 * i + 1]; }
+    for (int i = HIST; i < N; i++) {
+        int a = r[2 * i], b = r[2 * i + 1];
+        pw += a * a + b * b;
+        cl += (a >= 127) | (a <= -127) | (b >= 127) | (b <= -127);
+    }
+    s->pwr = (double)pw;
+    s->clip = cl;
+    float di = (float)si / N, dq = (float)sq / N;
+    for (int i = 0; i < N; i++) { I[i] = r[2 * i] - di; Q[i] = r[2 * i + 1] - dq; }
+    ph[0] = 0;
+    for (int i = 1; i < N; i++) {
+        float re = I[i] * I[i - 1] + Q[i] * Q[i - 1];
+        float im = Q[i] * I[i - 1] - I[i] * Q[i - 1];
+        ph[i] = fatan2(im, re);
+    }
+    const int T = C.taps;
+    float *out = s->out;
+    for (int k0 = 0; k0 < BLK; k0 += 4096) {
+        float *o = out + k0;
+        for (int k = 0; k < 4096; k++) o[k] = 0;
+        for (int j = 0; j < T; j++) {
+            const float h = fir[j];
+            const float *src = ph + HIST - (T - 1) + j + k0;
+            for (int k = 0; k < 4096; k++) o[k] += h * src[k];
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Stage 1: reader                                                     */
+
+static int read_full(int fd, void *buf, size_t n)
+{
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = read(fd, (char *)buf + got, n - got);
+        if (r == 0) return 0;
+        if (r < 0) { if (errno == EINTR) continue; return 0; }
+        got += (size_t)r;
+    }
+    return 1;
+}
+
+/* byte ring fed by the libhackrf callback */
+#define RING ((size_t)64 << 20)
+static uint8_t *ring;
+static size_t rhead = 0, rtail = 0;
+static pthread_mutex_t rmx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t rcv = PTHREAD_COND_INITIALIZER;
+static volatile long st_ovf = 0;
+
+static int rx_cb(hackrf_transfer *t)
+{
+    size_t n = (size_t)t->valid_length & ~(size_t)1;
+    pthread_mutex_lock(&rmx);
+    if (rhead - rtail + n > RING) {
+        st_ovf++;
+    } else {
+        size_t pos = rhead % RING, first = RING - pos < n ? RING - pos : n;
+        memcpy(ring + pos, t->buffer, first);
+        memcpy(ring, t->buffer + first, n - first);
+        rhead += n;
+        pthread_cond_signal(&rcv);
+    }
+    pthread_mutex_unlock(&rmx);
+    return (quit || g_stop) ? -1 : 0;
+}
+
+static int ring_read(void *buf, size_t n)
+{
+    pthread_mutex_lock(&rmx);
+    while (rhead - rtail < n && !quit && !g_stop) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 100000000;
+        if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+        pthread_cond_timedwait(&rcv, &rmx, &ts);
+    }
+    if (rhead - rtail < n) { pthread_mutex_unlock(&rmx); return 0; }
+    size_t pos = rtail % RING, first = RING - pos < n ? RING - pos : n;
+    memcpy(buf, ring + pos, first);
+    memcpy((uint8_t *)buf + first, ring, n - first);
+    rtail += n;
+    pthread_mutex_unlock(&rmx);
+    return 1;
+}
+
+static void *reader_thr(void *arg)
+{
+    (void)arg;
+    static int8_t hist[HIST * 2];
+    for (long seq = 0;; seq++) {
+        slot_t *s = &slots[seq % NSLOT];
+        pthread_mutex_lock(&mx);
+        if (s->state != S_FREE) st_rwait++;
+        while (s->state != S_FREE && !quit) pthread_cond_wait(&cv, &mx);
+        int q = quit;
+        pthread_mutex_unlock(&mx);
+        if (q) break;
+        memcpy(s->raw, hist, sizeof hist);
+        if (!(hdev ? ring_read(s->raw + HIST * 2, BLK * 2) : read_full(0, s->raw + HIST * 2, BLK * 2))) break;
+        memcpy(hist, s->raw + BLK * 2, sizeof hist);
+        pthread_mutex_lock(&mx);
+        s->seq = seq;
+        s->state = S_FILLED;
+        blocks_read = seq + 1;
+        wake();
+        pthread_mutex_unlock(&mx);
+    }
+    pthread_mutex_lock(&mx);
+    eof_in = 1;
+    wake();
+    pthread_mutex_unlock(&mx);
+    return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* Stage 2: demod workers                                              */
+
+static void *worker_thr(void *arg)
+{
+    (void)arg;
+    float *I = malloc(sizeof(float) * (BLK + HIST));
+    float *Q = malloc(sizeof(float) * (BLK + HIST));
+    float *ph = malloc(sizeof(float) * (BLK + HIST));
+    for (;;) {
+        slot_t *s = NULL;
+        pthread_mutex_lock(&mx);
+        for (;;) {
+            if (quit) break;
+            slot_t *c = &slots[next_work % NSLOT];
+            if (c->state == S_FILLED && c->seq == next_work) {
+                s = c; c->state = S_BUSY; next_work++; break;
+            }
+            if (eof_in && next_work >= blocks_read) break;
+            pthread_cond_wait(&cv, &mx);
+        }
+        pthread_mutex_unlock(&mx);
+        if (!s) break;
+        demod(s, I, Q, ph);
+        pthread_mutex_lock(&mx);
+        s->state = S_DONE;
+        wake();
+        pthread_mutex_unlock(&mx);
+    }
+    free(I); free(Q); free(ph);
+    return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* Stage 3: sync                                                       */
+
+static float *acc;
+static long acc_base = 0, acc_len = 0;
+static float pol = 0;     /* +1 or -1 once known: sync tips are minima of pol*v */
+static double Lin;        /* nominal input samples per line */
+
+#define SA(i) (pol * acc[(long)(i) - acc_base])
+
+static inline float interp(double x)
+{
+    double xl = x - acc_base;
+    long i = (long)floor(xl);
+    float t = (float)(xl - i);
+    const float *a = acc + i;
+    float p0 = a[-1], p1 = a[0], p2 = a[1], p3 = a[2];
+    return pol * (p1 + 0.5f * t * (p2 - p0 + t * (2 * p0 - 5 * p1 + 4 * p2 - p3 + t * (3 * (p1 - p2) + p3 - p0))));
+}
+
+static int cmpf(const void *a, const void *b)
+{
+    float x = *(const float *)a, y = *(const float *)b;
+    return (x > y) - (x < y);
+}
+
+/* percentiles of raw (un-polarised) data over [from, to) */
+static void percentiles(long from, long to, float *p1, float *p50, float *p99)
+{
+    enum { NS = 16384 };
+    static float tmp[NS];
+    long n = to - from, step = n / NS > 0 ? n / NS : 1;
+    int k = 0;
+    for (long i = from; i < to && k < NS; i += step) tmp[k++] = acc[i - acc_base];
+    qsort(tmp, k, sizeof(float), cmpf);
+    *p1 = tmp[k / 100];
+    *p50 = tmp[k / 2];
+    *p99 = tmp[k - 1 - k / 100];
+}
+
+static int run_below(long i, float thr, int maxn)
+{
+    int n = 0;
+    while (n < maxn && SA(i + n) < thr) n++;
+    return n;
+}
+
+/* score how "h-sync like" falling crossings are for the current polarity */
+static double sync_score(long from, long to, float thr)
+{
+    int wmin = (int)(3.5e-6 * C.fs), wmax = (int)(6.5e-6 * C.fs);
+    long last = -1, good = 0, total = 0;
+    for (long i = from + 1; i < to - wmax - 2; i++) {
+        if (SA(i - 1) >= thr && SA(i) < thr) {
+            int w = run_below(i, thr, wmax + 1);
+            if (w < wmin || w > wmax) continue;
+            if (last >= 0) {
+                total++;
+                if (fabs((double)(i - last) - Lin) < 0.02 * Lin) good++;
+            }
+            last = i;
+            i += wmin;
+        }
+    }
+    return total > 20 ? (double)good / total : 0;
+}
+
+static void detect_polarity(long from, long to)
+{
+    float p1, p50, p99;
+    percentiles(from, to, &p1, &p50, &p99);
+    if (C.invert >= 0) { pol = C.invert ? -1.f : 1.f; return; }
+    pol = 1.f;
+    double s1 = sync_score(from, to, (p1 + p50) / 2);
+    pol = -1.f;
+    double s2 = sync_score(from, to, (-p99 - p50) / 2);
+    if (fmax(s1, s2) < 0.3) { pol = 0; return; }   /* no video yet: decide later */
+    pol = (s1 >= s2) ? 1.f : -1.f;
+    if (!C.quiet) fprintf(stderr, "fpvrx: polarity score +1: %.2f  -1: %.2f -> %+d\n", s1, s2, (int)pol);
+}
+
+/* hunt for h-sync lock in [from, to); returns sub-sample edge position or -1 */
+static double hunt(long from, long to, float thr)
+{
+    int wmin = (int)(3.5e-6 * C.fs), wmax = (int)(6.5e-6 * C.fs);
+    for (long i = from + 1; i < to; i++) {
+        if (!(SA(i - 1) >= thr && SA(i) < thr)) continue;
+        int w = run_below(i, thr, wmax + 1);
+        if (w < wmin || w > wmax) continue;
+        long j0 = i + (long)(0.98 * Lin), j1 = i + (long)(1.02 * Lin);
+        for (long j = j0; j <= j1; j++) {
+            if (SA(j - 1) >= thr && SA(j) < thr) {
+                int w2 = run_below(j, thr, wmax + 1);
+                if (w2 >= wmin && w2 <= wmax) {
+                    float a = SA(i - 1), b = SA(i);
+                    return (i - 1) + (a - thr) / (a - b);
+                }
+            }
+        }
+    }
+    return -1;
+}
+
+static double find_edge(double p, double W, float thr)
+{
+    long i0 = (long)floor(p - W), i1 = (long)ceil(p + W);
+    int need = (int)(1.5e-6 * C.fs);
+    double best = -1, bestd = 1e18;
+    for (long i = i0; i <= i1; i++) {
+        float a = SA(i - 1), b = SA(i);
+        if (a >= thr && b < thr) {
+            int cnt = 0;
+            for (int k = 0; k < need; k++) cnt += SA(i + k) < thr;
+            if (cnt >= need * 8 / 10) {
+                double x = (i - 1) + (a - thr) / (a - b);
+                double d = fabs(x - p);
+                if (d < bestd) { bestd = d; best = x; }
+            }
+        }
+    }
+    return best;
+}
+
+static double mean_range(double t, double us0, double us1)
+{
+    long a = (long)(t + us0 * 1e-6 * C.fs), b = (long)(t + us1 * 1e-6 * C.fs);
+    double s = 0;
+    for (long i = a; i < b; i++) s += SA(i);
+    return s / (double)(b - a);
+}
+
+static double tip_var(double t)
+{
+    long a = (long)(t + 0.8e-6 * C.fs), b = (long)(t + 3.8e-6 * C.fs);
+    double s = 0, s2 = 0;
+    for (long i = a; i < b; i++) { double x = SA(i); s += x; s2 += x * x; }
+    double n = (double)(b - a), m = s / n;
+    return s2 / n - m * m;
+}
+
+static long fseq = 0;
+
+static field_t *acquire_field(int parity)
+{
+    pthread_mutex_lock(&mx);
+    field_t *f = &fields[fseq % NFIELD];
+    if (f->state != S_FREE) {
+        st_fdrop++;
+        pthread_mutex_unlock(&mx);
+        return NULL;
+    }
+    f->state = S_BUSY;
+    f->seq = fseq++;
+    pthread_mutex_unlock(&mx);
+    f->parity = parity;
+    f->nlines = 0;
+    memset(f->v, 0, sizeof f->v);
+    return f;
+}
+
+static int g_debug = 0;
+
+static void emit_field(field_t *f, int nlines)
+{
+    if (g_debug) fprintf(stderr, "field %ld: %d lines, parity %d\n", f ? f->seq : -1L, nlines, f ? f->parity : -1);
+    if (!f) return;
+    pthread_mutex_lock(&mx);
+    f->nlines = nlines;
+    f->state = S_FILLED;
+    wake();
+    pthread_mutex_unlock(&mx);
+}
+
+static void *sync_thr(void *arg)
+{
+    (void)arg;
+    long cseq = 0;
+    int locked = 0, miss = 0, in_v = 0, last_bf = 0, last_bs = 0, fline = 0;
+    double t = 0, L = Lin, tip = 0, blank = 0, hunt_from = 0;
+    const double W = 1.5e-6 * C.fs;
+    field_t *cf = acquire_field(0);
+    float line[SPL];
+    meas_t lm;
+    memset(&lm, 0, sizeof lm);
+
+    for (;;) {
+        /* fetch next demodulated block, in order */
+        slot_t *s = NULL;
+        pthread_mutex_lock(&mx);
+        for (;;) {
+            slot_t *c = &slots[cseq % NSLOT];
+            if (c->state == S_DONE && c->seq == cseq) { s = c; break; }
+            if ((eof_in && cseq >= blocks_read) || quit) break;
+            pthread_cond_wait(&cv, &mx);
+        }
+        pthread_mutex_unlock(&mx);
+        if (!s) break;
+
+        /* compact the accumulator, keeping what the line tracker still needs */
+        long keep = locked ? (long)floor(t) - 64 : acc_base + acc_len - (long)(3 * Lin);
+        if (acc_len + BLK > ACAP) keep = acc_base + acc_len + BLK - ACAP;
+        if (keep > acc_base) {
+            long d = keep - acc_base;
+            if (d > acc_len) d = acc_len;
+            memmove(acc, acc + d, sizeof(float) * (acc_len - d));
+            acc_base += d;
+            acc_len -= d;
+        }
+        memcpy(acc + acc_len, s->out, sizeof(float) * BLK);
+        acc_len += BLK;
+        {
+            double vs = 0;
+            for (int i = 0; i < BLK; i++) vs += s->out[i];
+            lm.vsum += vs; lm.vn += BLK;
+            lm.pwr += s->pwr; lm.nsamp += BLK; lm.clip += s->clip;
+            /* hand everything gathered since the last block to the controller */
+            pthread_mutex_lock(&mmx);
+            M.pwr += lm.pwr; M.nsamp += lm.nsamp; M.clip += lm.clip;
+            M.vsum += lm.vsum; M.vn += lm.vn;
+            M.tipvar += lm.tipvar; M.tipn += lm.tipn;
+            M.tip += lm.tip; M.blank += lm.blank; M.lvln += lm.lvln;
+            M.lines += lm.lines;
+            sy_locked = locked;
+            pthread_mutex_unlock(&mmx);
+            memset(&lm, 0, sizeof lm);
+        }
+        pthread_mutex_lock(&mx);
+        s->state = S_FREE;
+        wake();
+        pthread_mutex_unlock(&mx);
+        cseq++;
+        st_blocks++;
+
+        long end = acc_base + acc_len;
+        if (pol == 0) {
+            if (acc_len < BLK) continue;
+            detect_polarity(end - BLK, end);
+            sy_pol = (int)pol;
+            hunt_from = end - BLK;
+            if (pol == 0) continue;
+        }
+
+        if (!locked) {
+            float p1, p50, p99;
+            percentiles(end - BLK, end, &p1, &p50, &p99);
+            float ptip = pol > 0 ? p1 : -p99, pmed = pol * p50;
+            float thr = (ptip + pmed) / 2;
+            long from = (long)hunt_from;
+            if (from < acc_base + 2) from = acc_base + 2;
+            long to = end - (long)(2.2 * Lin);
+            double x = (to > from) ? hunt(from, to, thr) : -1;
+            if (x < 0) { hunt_from = to; continue; }
+            locked = 1; miss = 0; t = x; L = Lin;
+            tip = mean_range(t, 0.6, 4.0);
+            blank = mean_range(t, 5.0, 9.0);
+            st_relock++;
+        }
+
+        while (locked && t + 2 * L + W + 16 < end) {
+            /* line-locked resample to 910 samples, normalised to IRE (blank=0, sync=-40) */
+            float scale = (float)(40.0 / (blank - tip));
+            double step = L / SPL;
+            for (int n = 0; n < SPL; n++) line[n] = (float)((interp(t + n * step) - blank) * scale);
+
+            double lt = mean_range(t, 0.6, 4.0), lb = mean_range(t, 5.0, 9.0);
+
+            /* vertical sync: broad pulses fill most of a half line */
+            int c1 = 0, c2 = 0;
+            for (int n = 0; n < SPL / 2; n++) c1 += line[n] < -20.f;
+            for (int n = SPL / 2; n < SPL; n++) c2 += line[n] < -20.f;
+            int bf = c1 > SPL / 4, bs = c2 > SPL / 4;
+
+            if (bf || bs) {
+                in_v = 1; last_bf = bf; last_bs = bs;
+            } else {
+                if (in_v) {
+                    /* vsync just ended: this is line 7 of the new field */
+                    int parity = (last_bf && !last_bs) ? 1 : 0;
+                    emit_field(cf, fline);
+                    cf = acquire_field(parity);
+                    fline = 7;
+                    in_v = 0;
+                    st_fields++;
+                } else if (lb - lt > 0) {
+                    tip += 0.05 * (lt - tip);
+                    blank += 0.05 * (lb - blank);
+                    lm.tipvar += tip_var(t); lm.tipn++;
+                    lm.tip += lt; lm.blank += lb; lm.lvln++;
+                }
+            }
+            lm.lines++;
+            if (cf && fline < FLINES) memcpy(cf->v[fline], line, sizeof line);
+            if (++fline >= FLINES) {          /* no vsync found: free-run */
+                emit_field(cf, FLINES);
+                cf = acquire_field(0);
+                fline = 0;
+            }
+
+            /* h-sync tracking: second-order loop on the leading edge */
+            double p = t + L;
+            float thr = (float)((tip + blank) / 2);
+            double x = find_edge(p, W, thr);
+            if (x >= 0) {
+                double err = x - p;
+                L += 0.01 * err;
+                if (L < Lin * 0.99) L = Lin * 0.99;
+                if (L > Lin * 1.01) L = Lin * 1.01;
+                t = p + 0.25 * err;
+                miss = 0;
+            } else {
+                t = p;
+                if (++miss > 40) { locked = 0; hunt_from = t; }
+            }
+        }
+        sy_locked = locked; sy_L = L; sy_tip = tip; sy_blank = blank;
+    }
+
+    emit_field(cf, fline);
+    pthread_mutex_lock(&mx);
+    sync_done = 1;
+    wake();
+    pthread_mutex_unlock(&mx);
+    return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* Stage 4: decoders                                                   */
+
+static const float c4[4] = { 1, 0, -1, 0 };
+static const float s4[4] = { 0, 1, 0, -1 };
+
+static inline uint8_t clamp8(float x)
+{
+    return x <= 0 ? 0 : x >= 255 ? 255 : (uint8_t)(x + 0.5f);
+}
+
+static void decode_field(field_t *f)
+{
+    float mre[SPL], mim[SPL], Y[SPL], U[SPL], V[SPL], pU[SPL], pV[SPL];
+    int havep = 0;
+    const int a0 = C.hstart, a1 = C.hstart + C.width;
+    const float gain = 255.f / (float)(C.white - C.black), blk = (float)C.black;
+    double bsum = 0; int bn = 0;
+
+    for (int k = 0; k < C.vlines; k++) {
+        int ln = C.vstart + k;
+        uint8_t *row = f->rgb + (size_t)k * C.width * 3;
+        if (ln >= f->nlines || ln >= FLINES) { memset(row, 0, (size_t)C.width * 3); havep = 0; continue; }
+        const float *v = f->v[ln];
+
+        float bre = 0, bim = 0;
+        for (int n = 80; n < 108; n++) { bre += v[n] * c4[n & 3]; bim -= v[n] * s4[n & 3]; }
+        float A = 2.f * sqrtf(bre * bre + bim * bim) / 28.f;
+        bsum += A; bn++;
+        int col = C.colour && A > 4.f;
+
+        if (col) {
+            float th = atan2f(bim, bre) - (float)M_PI_2 + (float)(C.tint * M_PI / 180.0);
+            float cr = cosf(th), ci = -sinf(th);
+            float kk = (float)C.sat * 20.f / A;
+            for (int n = a0 - 4; n < a1 + 4; n++) {
+                mre[n] = 2.f * v[n] * c4[n & 3];
+                mim[n] = -2.f * v[n] * s4[n & 3];
+            }
+            for (int n = a0; n < a1; n++) {
+                float zr = (mre[n - 3] + 2 * mre[n - 2] + 3 * mre[n - 1] + 4 * mre[n] + 3 * mre[n + 1] + 2 * mre[n + 2] + mre[n + 3]) * (1.f / 16);
+                float zi = (mim[n - 3] + 2 * mim[n - 2] + 3 * mim[n - 1] + 4 * mim[n] + 3 * mim[n + 1] + 2 * mim[n + 2] + mim[n + 3]) * (1.f / 16);
+                float y = v[n] - (zr * c4[n & 3] - zi * s4[n & 3]);
+                float wr = zr * cr - zi * ci, wi = zr * ci + zi * cr;
+                Y[n] = y;
+                V[n] = wr * kk;
+                U[n] = -wi * kk;
+            }
+        } else {
+            for (int n = a0; n < a1; n++) { Y[n] = (v[n - 2] + 2 * v[n] + v[n + 2]) * 0.25f; U[n] = V[n] = 0; }
+        }
+
+        if (C.chroma_avg && havep && col) {
+            for (int n = a0; n < a1; n++) {
+                float u = U[n], w = V[n];
+                U[n] = 0.5f * (u + pU[n]); V[n] = 0.5f * (w + pV[n]);
+                pU[n] = u; pV[n] = w;
+            }
+        } else {
+            memcpy(pU + a0, U + a0, sizeof(float) * C.width);
+            memcpy(pV + a0, V + a0, sizeof(float) * C.width);
+        }
+        havep = col;
+
+        for (int n = a0; n < a1; n++) {
+            float y = Y[n], u = U[n], w = V[n];
+            uint8_t *px = row + (n - a0) * 3;
+            px[0] = clamp8((y + 1.140f * w - blk) * gain);
+            px[1] = clamp8((y - 0.395f * u - 0.581f * w - blk) * gain);
+            px[2] = clamp8((y + 2.032f * u - blk) * gain);
+        }
+    }
+    if (bn) { st_burst += bsum / bn; st_burst_n += 1; }
+}
+
+static void *decoder_thr(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        field_t *f = NULL;
+        pthread_mutex_lock(&mx);
+        for (;;) {
+            for (int i = 0; i < NFIELD; i++)
+                if (fields[i].state == S_FILLED && (!f || fields[i].seq < f->seq)) f = &fields[i];
+            if (f) { f->state = S_DECODING; break; }
+            if (sync_done || quit) break;
+            pthread_cond_wait(&cv, &mx);
+        }
+        pthread_mutex_unlock(&mx);
+        if (!f) break;
+        decode_field(f);
+        pthread_mutex_lock(&mx);
+        f->state = S_DECODED;
+        wake();
+        pthread_mutex_unlock(&mx);
+    }
+    pthread_mutex_lock(&mx);
+    decoders_alive--;
+    wake();
+    pthread_mutex_unlock(&mx);
+    return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* Stage 5: writer                                                     */
+
+static int write_full(int fd, const void *buf, size_t n)
+{
+    size_t done = 0;
+    while (done < n) {
+        ssize_t w = write(fd, (const char *)buf + done, n - done);
+        if (w < 0) { if (errno == EINTR) continue; return 0; }
+        done += (size_t)w;
+    }
+    return 1;
+}
+
+static void write_ppm(const char *path, const uint8_t *img, int w, int h)
+{
+    FILE *fp = fopen(path, "wb");
+    if (!fp) { perror(path); return; }
+    fprintf(fp, "P6\n%d %d\n255\n", w, h);
+    fwrite(img, 1, (size_t)w * h * 3, fp);
+    fclose(fp);
+    if (!C.quiet) fprintf(stderr, "fpvrx: wrote %s\n", path);
+}
+
+/* ---------- on-screen display ---------- */
+#include "font.h"
+
+typedef struct { int w, h; const unsigned char *data; } font_t;
+static const font_t FS = { FONT_S_W, FONT_S_H, &font_s[0][0] };
+static const font_t FL = { FONT_L_W, FONT_L_H, &font_l[0][0] };
+
+static void draw_text(uint8_t *img, int W, int H, int x, int y, const char *s, const font_t *f,
+                      uint8_t r, uint8_t g, uint8_t b)
+{
+    for (; *s; s++, x += f->w) {
+        int c = (unsigned char)*s;
+        if (c < 32 || c > 126) c = '?';
+        const unsigned char *gl = f->data + (size_t)(c - 32) * f->w * f->h;
+        for (int j = 0; j < f->h; j++) {
+            int yy = y + j;
+            if (yy < 0 || yy >= H) continue;
+            for (int i = 0; i < f->w; i++) {
+                int xx = x + i, a = gl[j * f->w + i];
+                if (xx < 0 || xx >= W || !a) continue;
+                uint8_t *p = img + ((size_t)yy * W + xx) * 3;
+                p[0] = (uint8_t)((p[0] * (255 - a) + r * a) / 255);
+                p[1] = (uint8_t)((p[1] * (255 - a) + g * a) / 255);
+                p[2] = (uint8_t)((p[2] * (255 - a) + b * a) / 255);
+            }
+        }
+    }
+}
+
+static void fill_rect(uint8_t *img, int W, int H, int x, int y, int w, int h,
+                      uint8_t r, uint8_t g, uint8_t b, int alpha)
+{
+    for (int yy = y < 0 ? 0 : y; yy < y + h && yy < H; yy++)
+        for (int xx = x < 0 ? 0 : x; xx < x + w && xx < W; xx++) {
+            uint8_t *p = img + ((size_t)yy * W + xx) * 3;
+            p[0] = (uint8_t)((p[0] * (255 - alpha) + r * alpha) / 255);
+            p[1] = (uint8_t)((p[1] * (255 - alpha) + g * alpha) / 255);
+            p[2] = (uint8_t)((p[2] * (255 - alpha) + b * alpha) / 255);
+        }
+}
+
+static int text_w(const char *s, const font_t *f) { return (int)strlen(s) * f->w; }
+
+/* status screen content: shared between the scanner (writes) and the writer (renders) */
+enum { UI_DIM, UI_WHITE, UI_GOOD, UI_WARN };
+typedef struct {
+    int active;
+    char head[96], sub[128];
+    char row[3][128];     /* previous, current, next */
+    int col[3];
+    double progress;      /* 0..1, <0 = none */
+} ui_t;
+static ui_t UI;
+static pthread_mutex_t uimx = PTHREAD_MUTEX_INITIALIZER;
+
+static void ui_row_color(int c, uint8_t *r, uint8_t *g, uint8_t *b)
+{
+    switch (c) {
+    case UI_WHITE: *r = 240; *g = 240; *b = 240; break;
+    case UI_GOOD:  *r = 90;  *g = 230; *b = 110; break;
+    case UI_WARN:  *r = 240; *g = 180; *b = 70;  break;
+    default:       *r = 120; *g = 125; *b = 135; break;
+    }
+}
+
+static void render_status(uint8_t *img, int W, int H, const ui_t *u)
+{
+    for (size_t i = 0; i < (size_t)W * H; i++) { img[3 * i] = 14; img[3 * i + 1] = 16; img[3 * i + 2] = 22; }
+    draw_text(img, W, H, (W - text_w(u->head, &FL)) / 2, 34, u->head, &FL, 240, 240, 240);
+    draw_text(img, W, H, (W - text_w(u->sub, &FS)) / 2, 82, u->sub, &FS, 150, 155, 165);
+    uint8_t r, g, b;
+    int cy = H / 2 - FL.h / 2;
+    fill_rect(img, W, H, 20, cy - 10, W - 40, FL.h + 20, 40, 58, 86, 255);
+    ui_row_color(u->col[0], &r, &g, &b);
+    draw_text(img, W, H, (W - text_w(u->row[0], &FS)) / 2, cy - 30 - FS.h, u->row[0], &FS, r, g, b);
+    ui_row_color(u->col[1], &r, &g, &b);
+    draw_text(img, W, H, (W - text_w(u->row[1], &FL)) / 2, cy, u->row[1], &FL, r, g, b);
+    ui_row_color(u->col[2], &r, &g, &b);
+    draw_text(img, W, H, (W - text_w(u->row[2], &FS)) / 2, cy + FL.h + 30, u->row[2], &FS, r, g, b);
+    if (u->progress >= 0) {
+        int bw = W - 160, bx = 80, by = H - 56;
+        fill_rect(img, W, H, bx, by, bw, 10, 50, 55, 65, 255);
+        fill_rect(img, W, H, bx, by, (int)(bw * fmin(1.0, u->progress)), 10, 90, 160, 230, 255);
+    }
+}
+
+static double cur_freq;                                  /* defined with the auto-tuner */
+static void chan_label(double hz, char *out, size_t n);  /* defined with the band plan */
+
+static double mono_now(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + t.tv_nsec * 1e-9;
+}
+
+static void *writer_thr(void *arg)
+{
+    (void)arg;
+    const int W = C.width, H = 2 * C.vlines;
+    const size_t rowb = (size_t)W * 3;
+    uint8_t *frame = calloc((size_t)H * rowb, 1);
+    long next = 0, nout = 0;
+    double last_field = mono_now(), last_status = 0;
+    for (;;) {
+        field_t *f = NULL;
+        int stop = 0;
+        pthread_mutex_lock(&mx);
+        for (;;) {
+            field_t *c = &fields[next % NFIELD];
+            if (c->seq == next && c->state == S_DECODED) { f = c; break; }
+            if (decoders_alive == 0 || quit) { stop = 1; break; }
+            if (!hdev) { pthread_cond_wait(&cv, &mx); continue; }
+            /* live: wake at least every 33 ms so status screens keep updating */
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += 33000000;
+            if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+            if (pthread_cond_timedwait(&cv, &mx, &ts) == ETIMEDOUT) break;
+        }
+        pthread_mutex_unlock(&mx);
+        if (stop) break;
+
+        if (!f) {
+            /* no video field ready: scan screen, or "no signal" after half a second */
+            double now = mono_now();
+            ui_t u;
+            pthread_mutex_lock(&uimx);
+            u = UI;
+            pthread_mutex_unlock(&uimx);
+            if (!u.active) {
+                if (now - last_field < 0.5) continue;
+                char lab[96];
+                chan_label(cur_freq, lab, sizeof lab);
+                memset(&u, 0, sizeof u);
+                snprintf(u.head, sizeof u.head, "NO SIGNAL");
+                snprintf(u.sub, sizeof u.sub, "waiting for analog video");
+                snprintf(u.row[1], sizeof u.row[1], "%s", lab);
+                u.col[1] = UI_WARN;
+                u.progress = -1;
+            }
+            if (now - last_status < 1.0 / 30) continue;
+            last_status = now;
+            render_status(frame, W, H, &u);
+            if (!C.nulout && !write_full(1, frame, (size_t)H * rowb)) {
+                pthread_mutex_lock(&mx); quit = 1; wake(); pthread_mutex_unlock(&mx);
+                break;
+            }
+            continue;
+        }
+        last_field = mono_now();
+
+        int p = f->parity ^ C.swap;
+        for (int k = 0; k < C.vlines; k++) {
+            const uint8_t *src = f->rgb + k * rowb;
+            int r = 2 * k + p;
+            memcpy(frame + r * rowb, src, rowb);
+            if (!C.weave && r + 1 < H) memcpy(frame + (r + 1) * rowb, src, rowb);
+        }
+        if (!C.weave && p == 1) memcpy(frame, f->rgb, rowb);
+
+        pthread_mutex_lock(&mx);
+        f->state = S_FREE;
+        wake();
+        pthread_mutex_unlock(&mx);
+        next++;
+
+        if (hdev) {
+            /* active channel, top left */
+            char lab[96];
+            chan_label(cur_freq, lab, sizeof lab);
+            fill_rect(frame, W, H, 6, 6, text_w(lab, &FS) + 16, FS.h + 10, 0, 0, 0, 150);
+            draw_text(frame, W, H, 14, 11, lab, &FS, 255, 255, 255);
+        }
+
+        if (C.snap && nout == C.snap_frame) write_ppm(C.snap, frame, W, H);
+        if (!C.nulout && !write_full(1, frame, (size_t)H * rowb)) {
+            pthread_mutex_lock(&mx);
+            quit = 1;
+            wake();
+            pthread_mutex_unlock(&mx);
+            break;
+        }
+        nout++;
+    }
+    free(frame);
+    pthread_mutex_lock(&mx);
+    writer_done = 1;
+    wake();
+    pthread_mutex_unlock(&mx);
+    return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+
+/* ------------------------------------------------------------------ */
+/* Auto-tuner: frequency centring + gain control, live on the HackRF   */
+
+static double cur_freq;
+static int cur_lna, cur_vga, g_scanned = 0;
+static volatile double ct_rms = 0, ct_snr = 0, ct_off = 0, ct_clip = 0;
+static volatile int ct_phase = 0;   /* 0 acquire/track, 1 gain scan */
+
+static void ms_sleep(int ms)
+{
+    struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
+    while (nanosleep(&ts, &ts) && errno == EINTR) {}
+}
+
+typedef struct { double rms, clip, snr, off, mean_off; long lines, lvln; } est_t;
+
+static est_t take_est(void)
+{
+    meas_t m;
+    pthread_mutex_lock(&mmx);
+    m = M;
+    memset(&M, 0, sizeof M);
+    pthread_mutex_unlock(&mmx);
+    est_t e;
+    memset(&e, 0, sizeof e);
+    if (m.nsamp > 0) { e.rms = sqrt(m.pwr / m.nsamp); e.clip = (double)m.clip / m.nsamp; }
+    if (m.vn > 0) e.mean_off = m.vsum / m.vn * C.fs / (2 * M_PI);
+    e.lines = m.lines;
+    e.lvln = m.lvln;
+    if (m.lvln > 100 && m.tipn > 100) {
+        double tip = m.tip / m.lvln, blank = m.blank / m.lvln, span = blank - tip;
+        if (span > 0) {
+            double noise_ire = sqrt(fmax(m.tipvar / m.tipn, 1e-12)) * 40.0 / span;
+            e.snr = 20 * log10(100.0 / noise_ire);
+            /* frequency (relative to the LO) of the video level we want centred */
+            double lvl = blank + span * C.center_ire / 40.0;
+            e.off = pol * lvl * C.fs / (2 * M_PI);
+        }
+    }
+    return e;
+}
+
+static void apply_gain(int lna, int vga)
+{
+    lna = lna < 0 ? 0 : lna > 40 ? 40 : lna;
+    lna -= lna % 8;
+    vga = vga < 0 ? 0 : vga > 62 ? 62 : vga;
+    vga -= vga % 2;
+    if (lna != cur_lna) { hackrf_set_lna_gain(hdev, (uint32_t)lna); cur_lna = lna; }
+    if (vga != cur_vga) { hackrf_set_vga_gain(hdev, (uint32_t)vga); cur_vga = vga; }
+}
+
+static void apply_freq(double f)
+{
+    hackrf_set_freq(hdev, (uint64_t)llround(f));
+    cur_freq = f;
+}
+
+/* settle after a change, then measure for ms milliseconds */
+static est_t measure(int ms)
+{
+    ms_sleep(250);
+    take_est();
+    ms_sleep(ms);
+    return take_est();
+}
+
+/* gain change (dB) that brings the IQ level to target; clipping makes rms read low, so force a cut */
+static double level_error_db(const est_t *e)
+{
+    double d = 20 * log10(C.rms_target / e->rms);
+    if (e->clip > 1e-2) d = fmin(d, -10);
+    else if (e->clip > 2e-4) d = fmin(d, -3);
+    return d;
+}
+
+static int level_ok(const est_t *e)
+{
+    return e->rms > 0 && fabs(20 * log10(e->rms / C.rms_target)) < 4 && e->clip <= 2e-4;
+}
+
+/* set LNA, then trim the VGA so the IQ level is on target, then measure */
+static est_t try_gain(int L, int V)
+{
+    apply_gain(L, V);
+    for (int k = 0; k < 2; k++) {
+        est_t e = measure(300);
+        if (e.rms <= 0 || level_ok(&e)) break;
+        apply_gain(cur_lna, cur_vga + 2 * (int)lround(level_error_db(&e) / 2));
+    }
+    return measure(600);
+}
+
+/* compare LNA settings at the same IQ level; keep the best video SNR. Stops once SNR falls well off. */
+static void gain_scan(void)
+{
+    static const int lnas[] = { 40, 32, 24, 16 };
+    int bl = cur_lna, bv = cur_vga, l0 = cur_lna, v0 = cur_vga;
+    double best = -1e9, best_snr = -1e9;
+    for (size_t i = 0; i < sizeof lnas / sizeof lnas[0]; i++) {
+        int L = lnas[i];
+        int V = v0 + (l0 - L);              /* keep the total gain about the same */
+        if (V > 62) continue;
+        est_t e = try_gain(L, V);
+        double score = e.snr;
+        if (e.clip > 2e-4) score -= 20;
+        if (e.lvln < 3000) score -= 50;
+        if (!C.quiet)
+            fprintf(stderr, "fpvrx: gain scan  LNA %2d VGA %2d  ->  rms %4.0f  clip %.1e  SNR %5.1f dB\n",
+                    cur_lna, cur_vga, e.rms, e.clip, e.snr);
+        if (score > best) { best = score; best_snr = e.snr; bl = cur_lna; bv = cur_vga; }
+        if (e.snr < best_snr - 6) break;
+    }
+    apply_gain(bl, bv);
+    if (!C.quiet) fprintf(stderr, "fpvrx: gain scan  chose LNA %d VGA %d (SNR %.1f dB)\n", bl, bv, best_snr);
+}
+
+static void agc_step(const est_t *e)
+{
+    if (e->rms <= 0 || level_ok(e)) return;
+    double d = level_error_db(e);
+    if (fabs(d) < 4 && e->clip <= 2e-4) return;
+    d = fmax(-20, fmin(12, d));
+    int l = cur_lna, v = cur_vga + 2 * (int)lround(d / 2);
+    /* before the gain scan, keep the LNA as high as the level allows (best noise figure);
+       after it, respect the scan's LNA and only move it when the VGA runs out of range */
+    int vmax = g_scanned ? 62 : 40;
+    while (v > vmax && l < 40) { l += 8; v -= 8; }
+    while (v < 0 && l > 0) { l -= 8; v += 8; }
+    int ol = cur_lna, ov = cur_vga;
+    apply_gain(l, v);
+    if (!C.quiet && (ol != cur_lna || ov != cur_vga))
+        fprintf(stderr, "fpvrx: agc  rms %.0f clip %.1e -> LNA %d VGA %d\n", e->rms, e->clip, cur_lna, cur_vga);
+}
+
+static void *ctl_thr(void *arg)
+{
+    (void)arg;
+    int scanned = !C.auto_gain, unlocked_s = 0;
+    ms_sleep(500);
+    take_est();
+    while (!quit && !g_stop) {
+        ms_sleep(1000);
+        est_t e = take_est();
+        ct_rms = e.rms; ct_clip = e.clip; ct_snr = e.snr; ct_off = e.off;
+        int locked = sy_locked && e.lvln > 2000;
+
+        if (C.auto_gain) agc_step(&e);
+
+        if (C.auto_freq) {
+            if (locked) {
+                unlocked_s = 0;
+                if (fabs(e.off) > C.deadband) {
+                    double step = 0.8 * e.off;
+                    if (step > 1.5e6) step = 1.5e6;
+                    if (step < -1.5e6) step = -1.5e6;
+                    if (!C.quiet)
+                        fprintf(stderr, "fpvrx: tune  %.3f -> %.3f MHz  (centre offset %+.0f kHz)\n",
+                                cur_freq / 1e6, (cur_freq + step) / 1e6, e.off / 1e3);
+                    apply_freq(cur_freq + step);
+                    ms_sleep(200);
+                    take_est();
+                    continue;
+                }
+            } else if (++unlocked_s >= 2 && fabs(e.mean_off) > 500e3) {
+                /* no lock: pull the signal's average frequency to the middle of the band */
+                double step = e.mean_off;
+                if (step > 3e6) step = 3e6;
+                if (step < -3e6) step = -3e6;
+                if (!C.quiet)
+                    fprintf(stderr, "fpvrx: acquire  %.3f -> %.3f MHz  (mean offset %+.0f kHz)\n",
+                            cur_freq / 1e6, (cur_freq + step) / 1e6, e.mean_off / 1e3);
+                apply_freq(cur_freq + step);
+                ms_sleep(200);
+                take_est();
+                continue;
+            }
+        }
+
+        if (!scanned && locked && level_ok(&e) && (!C.auto_freq || fabs(e.off) < 2 * C.deadband)) {
+            ct_phase = 1;
+            gain_scan();
+            scanned = 1;
+            g_scanned = 1;
+            ct_phase = 0;
+        }
+    }
+    return NULL;
+}
+
+static int open_hackrf(void)
+{
+    int r = hackrf_init();
+    if (r) { fprintf(stderr, "fpvrx: hackrf_init: %s\n", hackrf_error_name(r)); return 0; }
+    r = hackrf_open(&hdev);
+    if (r) { fprintf(stderr, "fpvrx: hackrf_open: %s (is another program using it?)\n", hackrf_error_name(r)); hdev = NULL; return 0; }
+    ring = malloc(RING);
+    if (!ring) return 0;
+    hackrf_set_sample_rate(hdev, C.fs);
+    hackrf_set_baseband_filter_bandwidth(hdev, hackrf_compute_baseband_filter_bw((uint32_t)C.fs));
+    hackrf_set_amp_enable(hdev, (uint8_t)C.amp);
+    cur_lna = -1; cur_vga = -1;
+    apply_gain(C.lna, C.vga);
+    apply_freq(C.freq > 0 ? C.freq : 5800e6);
+    r = hackrf_start_rx(hdev, rx_cb, NULL);
+    if (r) { fprintf(stderr, "fpvrx: hackrf_start_rx: %s\n", hackrf_error_name(r)); return 0; }
+    if (!C.quiet)
+        fprintf(stderr, "fpvrx: HackRF open, amp %d, LNA %d, VGA %d, auto-freq %s, auto-gain %s\n",
+                C.amp, cur_lna, cur_vga, C.auto_freq ? "on" : "off", C.auto_gain ? "on" : "off");
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Startup channel scan                                                */
+/*
+ * Analog 5.8 GHz band plan (oscarliang.com/fpv-channels, Sept 2026).
+ * The HackRF sees 20 MHz at a time, but an analog channel occupies ~20-30 MHz, so
+ * only one can be decoded at once. Detection is cheaper: stage 1 steps 16 MHz
+ * windows across the whole plan and builds one power spectrum (each capture covers
+ * 2-3 channel frequencies); stage 2 tunes to the strongest candidates and checks
+ * for real NTSC sync, ranking them by video SNR.
+ */
+static const struct { char band; const char *name; int f[8]; } BANDS[] = {
+    { 'A', "A",           { 5865, 5845, 5825, 5805, 5785, 5765, 5745, 5725 } },
+    { 'B', "B",           { 5733, 5752, 5771, 5790, 5809, 5828, 5847, 5866 } },
+    { 'E', "E",           { 5705, 5685, 5665, 5645, 5885, 5905, 5925, 5945 } },
+    { 'F', "F/Fatshark",  { 5740, 5760, 5780, 5800, 5820, 5840, 5860, 5880 } },
+    { 'R', "R/Raceband",  { 5658, 5695, 5732, 5769, 5806, 5843, 5880, 5917 } },
+    { 'D', "D/Diatone",   { 5362, 5399, 5436, 5473, 5510, 5547, 5584, 5621 } },
+    { 'U', "U",           { 5325, 5348, 5366, 5384, 5402, 5420, 5438, 5456 } },
+    { 'O', "O",           { 5474, 5492, 5510, 5528, 5546, 5564, 5582, 5600 } },
+    { 'L', "L/LowBand",   { 5333, 5373, 5413, 5453, 5493, 5533, 5573, 5613 } },
+    { 'H', "H",           { 5653, 5693, 5733, 5773, 5813, 5853, 5893, 5933 } },
+};
+#define NBANDS ((int)(sizeof BANDS / sizeof BANDS[0]))
+
+static const char *g_bands = "ABEFRDUOLH";
+
+/* every band/channel name sitting on frequency mhz, e.g. "F8/R7" */
+static void chan_names(int mhz, char *out, size_t n)
+{
+    out[0] = 0;
+    for (int b = 0; b < NBANDS; b++) {
+        if (!strchr(g_bands, BANDS[b].band)) continue;
+        for (int c = 0; c < 8; c++)
+            if (abs(BANDS[b].f[c] - mhz) <= 1) {
+                size_t l = strlen(out);
+                snprintf(out + l, n - l, "%s%c%d", l ? "/" : "", BANDS[b].band, c + 1);
+            }
+    }
+}
+
+/* "R8  5917.2 MHz" for the nearest channel within 6 MHz, else just the frequency */
+static void chan_label(double hz, char *out, size_t n)
+{
+    int best = -1;
+    double bd = 6e6;
+    for (int b = 0; b < NBANDS; b++) {
+        if (!strchr(g_bands, BANDS[b].band)) continue;
+        for (int c = 0; c < 8; c++) {
+            double d = fabs(BANDS[b].f[c] * 1e6 - hz);
+            if (d <= bd) { bd = d; best = BANDS[b].f[c]; }
+        }
+    }
+    if (best > 0) {
+        char nm[64];
+        chan_names(best, nm, sizeof nm);
+        snprintf(out, n, "%s  %.1f MHz", nm, hz / 1e6);
+    } else {
+        snprintf(out, n, "%.1f MHz", hz / 1e6);
+    }
+}
+
+static void ui_set(int active, const char *head, const char *sub, double progress)
+{
+    pthread_mutex_lock(&uimx);
+    UI.active = active;
+    if (head) snprintf(UI.head, sizeof UI.head, "%s", head);
+    if (sub) snprintf(UI.sub, sizeof UI.sub, "%s", sub);
+    UI.progress = progress;
+    pthread_mutex_unlock(&uimx);
+}
+
+static void ui_row(int i, int mhz, const char *obs, int col)
+{
+    char nm[64];
+    pthread_mutex_lock(&uimx);
+    if (mhz <= 0) {
+        UI.row[i][0] = 0;
+    } else {
+        chan_names(mhz, nm, sizeof nm);
+        snprintf(UI.row[i], sizeof UI.row[i], "%s %d MHz  %s", nm, mhz, obs);
+    }
+    UI.col[i] = col;
+    pthread_mutex_unlock(&uimx);
+}
+
+static void fft_inplace(float *re, float *im, int n)
+{
+    for (int i = 1, j = 0; i < n; i++) {
+        int bit = n >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) { float t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; }
+    }
+    for (int len = 2; len <= n; len <<= 1) {
+        double a = -2 * M_PI / len;
+        float wr = (float)cos(a), wi = (float)sin(a);
+        for (int i = 0; i < n; i += len) {
+            float cr = 1, ci = 0;
+            for (int k = 0; k < len / 2; k++) {
+                int p = i + k, q = p + len / 2;
+                float xr = re[q] * cr - im[q] * ci, xi = re[q] * ci + im[q] * cr;
+                re[q] = re[p] - xr; im[q] = im[p] - xi;
+                re[p] += xr; im[p] += xi;
+                float t = cr * wr - ci * wi; ci = cr * wi + ci * wr; cr = t;
+            }
+        }
+    }
+}
+
+static void discard_bytes(size_t n)
+{
+    static uint8_t junk[1 << 16];
+    while (n > 0) {
+        size_t k = n < sizeof junk ? n : sizeof junk;
+        if (!ring_read(junk, k)) return;
+        n -= k;
+    }
+}
+
+/* retune and capture nsamp fresh samples (samples queued in USB transfers at the old frequency are dropped) */
+static int capture_at(double f, int8_t *buf, size_t nsamp)
+{
+    apply_freq(f);
+    discard_bytes((size_t)1536 << 10);
+    return ring_read(buf, nsamp * 2);
+}
+
+/* NTSC sync check on a captured block: returns sync score (0..1) and video SNR (dB) */
+static double video_check(const int8_t *iq, long n, double *snr_out)
+{
+    float *v = malloc(sizeof(float) * n), *ph = malloc(sizeof(float) * n);
+    double di = 0, dq = 0;
+    for (long i = 0; i < n; i++) { di += iq[2 * i]; dq += iq[2 * i + 1]; }
+    di /= n; dq /= n;
+    ph[0] = 0;
+    for (long i = 1; i < n; i++) {
+        float i0 = iq[2 * i - 2] - (float)di, q0 = iq[2 * i - 1] - (float)dq;
+        float i1 = iq[2 * i] - (float)di, q1 = iq[2 * i + 1] - (float)dq;
+        ph[i] = fatan2(q1 * i0 - i1 * q0, i1 * i0 + q1 * q0);
+    }
+    const int T = C.taps;
+    for (long k = 0; k < n; k++) {
+        float a = 0;
+        if (k >= T) for (int j = 0; j < T; j++) a += fir[j] * ph[k - T + 1 + j];
+        v[k] = a;
+    }
+    long from = T + 16, to = n - (long)(2 * Lin);
+    /* percentiles */
+    enum { NS = 8192 };
+    static float tmp[NS];
+    long step = (to - from) / NS > 0 ? (to - from) / NS : 1;
+    int m = 0;
+    for (long i = from; i < to && m < NS; i += step) tmp[m++] = v[i];
+    qsort(tmp, m, sizeof(float), cmpf);
+    float p1 = tmp[m / 100], p50 = tmp[m / 2], p99 = tmp[m - 1 - m / 100];
+    int wmin = (int)(3.5e-6 * C.fs), wmax = (int)(6.5e-6 * C.fs);
+    double best = 0, best_snr = 0;
+    for (int s = 0; s < 2; s++) {
+        float sg = s ? -1.f : 1.f, tip0 = s ? -p99 : p1, thr = (tip0 + sg * p50) / 2;
+        long last = -1, good = 0, total = 0;
+        double tv = 0, ts = 0, bs = 0; long tn = 0;
+        for (long i = from + 1; i < to - wmax; i++) {
+            if (!(sg * v[i - 1] >= thr && sg * v[i] < thr)) continue;
+            int w = 0;
+            while (w <= wmax && sg * v[i + w] < thr) w++;
+            if (w < wmin || w > wmax) continue;
+            if (last >= 0) {
+                total++;
+                if (fabs((double)(i - last) - Lin) < 0.02 * Lin) {
+                    good++;
+                    long a = i + (long)(0.8e-6 * C.fs), b = i + (long)(3.8e-6 * C.fs);
+                    long c = i + (long)(5.0e-6 * C.fs), d = i + (long)(9.0e-6 * C.fs);
+                    double sm = 0, s2 = 0, bl = 0;
+                    for (long k = a; k < b; k++) { double x = sg * v[k]; sm += x; s2 += x * x; }
+                    for (long k = c; k < d; k++) bl += sg * v[k];
+                    sm /= (b - a); s2 /= (b - a); bl /= (d - c);
+                    tv += s2 - sm * sm; ts += sm; bs += bl; tn++;
+                }
+            }
+            last = i;
+            i += wmin;
+        }
+        double score = total > 20 ? (double)good / total : 0;
+        if (score > best) {
+            best = score;
+            best_snr = 0;
+            if (tn > 20) {
+                double tip = ts / tn, blank = bs / tn, span = blank - tip;
+                if (span > 0) best_snr = 20 * log10(100.0 / (sqrt(fmax(tv / tn, 1e-12)) * 40.0 / span));
+            }
+        }
+    }
+    free(v); free(ph);
+    *snr_out = best_snr;
+    return best;
+}
+
+typedef struct { int mhz; double pwr_db, score, snr; } cand_t;
+
+static int cmp_double(const void *a, const void *b)
+{
+    double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
+static int cmp_cand_pwr(const void *a, const void *b)
+{
+    double x = ((const cand_t *)a)->pwr_db, y = ((const cand_t *)b)->pwr_db;
+    return (y > x) - (y < x);
+}
+
+/* returns chosen frequency in Hz, or 0 if no analog video was found.
+   Keeps the on-screen scan view (previous / current / next channel) up to date. */
+static double scan_channels(void)
+{
+    /* unique channel frequencies in the selected bands, in frequency order */
+    int chans[NBANDS * 8], nch = 0, lo = 99999, hi = 0;
+    for (int b = 0; b < NBANDS; b++) {
+        if (!strchr(g_bands, BANDS[b].band)) continue;
+        for (int c = 0; c < 8; c++) {
+            int f = BANDS[b].f[c], dup = 0;
+            for (int k = 0; k < nch; k++) dup |= abs(chans[k] - f) <= 1;
+            if (!dup) chans[nch++] = f;
+            if (f < lo) lo = f;
+            if (f > hi) hi = f;
+        }
+    }
+    if (!nch) return 0;
+    for (int i = 1; i < nch; i++)
+        for (int j = i; j > 0 && chans[j - 1] > chans[j]; j--) { int t = chans[j]; chans[j] = chans[j - 1]; chans[j - 1] = t; }
+    char obs[NBANDS * 8][48];
+    int obsc[NBANDS * 8];
+
+    /* stage 1: survey in 16 MHz windows (the central 16 of the 20 MHz the HackRF delivers) */
+    enum { NFFT = 512 };
+    const double usable = 16e6, binw = C.fs / NFFT;
+    const int half_bins = (int)(usable / 2 / binw);
+    int span0 = lo - 15, span1 = hi + 15, nmhz = span1 - span0 + 1;
+    int total_win = (int)ceil((span1 - span0) * 1e6 / usable);
+    double *band = calloc(nmhz, sizeof(double)), *sorted = malloc(sizeof(double) * nmhz);
+    int *bandn = calloc(nmhz, sizeof(int));
+    const size_t NS = (size_t)1 << 17;
+    int8_t *buf = malloc(((size_t)1 << 21) * 2);
+    float re[NFFT], im[NFFT], win[NFFT];
+    double acc_p[NFFT];
+    for (int i = 0; i < NFFT; i++) win[i] = (float)(0.5 - 0.5 * cos(2 * M_PI * i / NFFT));
+
+    /* channel power (dB over floor) from what has been measured so far */
+    #define CHAN_DB(k, fl) ({ double s_ = 0; int n_ = 0;                                   \
+        for (int d_ = -7; d_ <= 7; d_++) { int i_ = chans[k] + d_ - span0;                  \
+            if (i_ >= 0 && i_ < nmhz && bandn[i_]) { s_ += band[i_] / bandn[i_]; n_++; } }  \
+        n_ && (fl) > 0 ? 10 * log10(s_ / n_ / (fl)) : 0; })
+
+    char sub[128];
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int nwin = 0;
+    for (double fc = span0 * 1e6 + usable / 2; fc - usable / 2 < span1 * 1e6; fc += usable) {
+        if (g_stop) break;
+        if (!capture_at(fc, buf, NS)) break;
+        nwin++;
+        memset(acc_p, 0, sizeof acc_p);
+        double mi = 0, mq = 0;
+        for (size_t i = 0; i < NS; i++) { mi += buf[2 * i]; mq += buf[2 * i + 1]; }
+        mi /= NS; mq /= NS;
+        for (size_t s = 0; s + NFFT <= NS; s += NFFT) {
+            for (int i = 0; i < NFFT; i++) {
+                re[i] = (buf[2 * (s + i)] - (float)mi) * win[i];
+                im[i] = (buf[2 * (s + i) + 1] - (float)mq) * win[i];
+            }
+            fft_inplace(re, im, NFFT);
+            for (int i = 0; i < NFFT; i++) acc_p[i] += re[i] * re[i] + im[i] * im[i];
+        }
+        for (int k = -half_bins; k < half_bins; k++) {
+            if (abs(k) <= 2) continue;                        /* LO leakage at DC */
+            int bin = (k + NFFT) % NFFT;
+            int mhz = (int)lround((fc + k * binw) / 1e6) - span0;
+            if (mhz >= 0 && mhz < nmhz) { band[mhz] += acc_p[bin]; bandn[mhz]++; }
+        }
+
+        /* describe the channels this window covered; provisional floor = lower quartile so far */
+        int ns = 0;
+        for (int i = 0; i < nmhz; i++) if (bandn[i]) sorted[ns++] = band[i] / bandn[i];
+        qsort(sorted, ns, sizeof(double), cmp_double);
+        double fl = ns ? sorted[ns / 4] : 1;
+        int last = -1;
+        for (int k = 0; k < nch; k++) {
+            if (fabs(chans[k] * 1e6 - fc) >= usable / 2) continue;
+            double db = CHAN_DB(k, fl);
+            if (db < 3) { snprintf(obs[k], sizeof obs[k], "quiet"); obsc[k] = UI_DIM; }
+            else { snprintf(obs[k], sizeof obs[k], "signal %+.0f dB", db); obsc[k] = UI_WARN; }
+            last = k;
+        }
+        if (last >= 0) {
+            ui_row(0, last > 0 ? chans[last - 1] : 0, last > 0 ? obs[last - 1] : "", last > 0 ? obsc[last - 1] : UI_DIM);
+            ui_row(1, chans[last], obs[last], obsc[last] == UI_DIM ? UI_WHITE : obsc[last]);
+            ui_row(2, last + 1 < nch ? chans[last + 1] : 0, "next", UI_DIM);
+            snprintf(sub, sizeof sub, "survey  %.0f-%.0f MHz   window %d/%d", (fc - usable / 2) / 1e6,
+                     (fc + usable / 2) / 1e6, nwin, total_win);
+            ui_set(1, "SCANNING ANALOG CHANNELS", sub, 0.6 * nwin / total_win);
+        }
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double survey_s = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) * 1e-9;
+
+    /* final floor: median over the whole plan */
+    int ns = 0;
+    for (int i = 0; i < nmhz; i++) if (bandn[i]) sorted[ns++] = band[i] / bandn[i];
+    qsort(sorted, ns, sizeof(double), cmp_double);
+    double floor_p = ns ? sorted[ns / 2] : 1;
+
+    cand_t cand[NBANDS * 8];
+    for (int k = 0; k < nch; k++) {
+        cand[k].mhz = chans[k];
+        cand[k].pwr_db = CHAN_DB(k, floor_p);
+        cand[k].score = cand[k].snr = 0;
+    }
+    #undef CHAN_DB
+    qsort(cand, nch, sizeof(cand_t), cmp_cand_pwr);
+    if (!C.quiet)
+        fprintf(stderr, "fpvrx: scan  surveyed %d-%d MHz (%d channels) in %d windows, %.2f s\n",
+                lo, hi, nch, nwin, survey_s);
+
+    /* stage 2: verify the strongest candidates (skip ones within 8 MHz of one already queued) */
+    int vl[8], nvl = 0;
+    for (int k = 0; k < nch && nvl < 8; k++) {
+        if (cand[k].pwr_db < 3.0) break;
+        int near = 0;
+        for (int j = 0; j < nvl; j++) near |= abs(cand[vl[j]].mhz - cand[k].mhz) < 8;
+        if (!near) vl[nvl++] = k;
+    }
+    char res[8][48];
+    int resc[8];
+    double best_f = 0, best_snr = -1e9;
+    for (int i = 0; i < nvl && !g_stop; i++) {
+        cand_t *cd = &cand[vl[i]];
+        char q[48];
+        if (i > 0) ui_row(0, cand[vl[i - 1]].mhz, res[i - 1], resc[i - 1]);
+        else ui_row(0, 0, "", UI_DIM);
+        ui_row(1, cd->mhz, "checking for video...", UI_WHITE);
+        if (i + 1 < nvl) {
+            snprintf(q, sizeof q, "queued, signal %+.0f dB", cand[vl[i + 1]].pwr_db);
+            ui_row(2, cand[vl[i + 1]].mhz, q, UI_DIM);
+        } else {
+            ui_row(2, 0, "", UI_DIM);
+        }
+        snprintf(sub, sizeof sub, "checking candidate %d of %d for analog video", i + 1, nvl);
+        ui_set(1, "SCANNING ANALOG CHANNELS", sub, 0.6 + 0.4 * i / nvl);
+
+        const size_t NV = (size_t)1 << 20;   /* ~52 ms, ~3 fields */
+        if (!capture_at(cd->mhz * 1e6, buf, NV)) break;
+        double snr = 0, sc = video_check(buf, (long)NV, &snr);
+        cd->score = sc;
+        cd->snr = snr;
+        int video = sc > 0.5;
+        if (video) { snprintf(res[i], sizeof res[i], "VIDEO  SNR %.0f dB", snr); resc[i] = UI_GOOD; }
+        else { snprintf(res[i], sizeof res[i], "signal %+.0f dB, no video", cd->pwr_db); resc[i] = UI_WARN; }
+        ui_row(1, cd->mhz, res[i], resc[i]);
+
+        char nm[64];
+        chan_names(cd->mhz, nm, sizeof nm);
+        if (!C.quiet) {
+            fprintf(stderr, "fpvrx: scan  %-12s %4d MHz  power %+5.1f dB  %s", nm, cd->mhz, cd->pwr_db,
+                    video ? "VIDEO" : "no video");
+            if (video) fprintf(stderr, "  (sync %.2f, SNR %.1f dB)", sc, snr);
+            fprintf(stderr, "\n");
+        }
+        if (video && snr > best_snr) { best_snr = snr; best_f = cd->mhz * 1e6; }
+    }
+    if (nvl == 0) {
+        if (!C.quiet) fprintf(stderr, "fpvrx: scan  nothing above the noise floor\n");
+        ui_row(0, 0, "", UI_DIM);
+        ui_row(1, 0, "", UI_DIM);
+        ui_row(2, 0, "", UI_DIM);
+    }
+    free(band); free(bandn); free(sorted); free(buf);
+    return best_f;
+}
+
+static void on_signal(int sig) { (void)sig; g_stop = 1; }
+
+static void usage(void)
+{
+    fprintf(stderr,
+        "usage: fpvrx --hackrf MHZ [options] | ffplay -f rawvideo ...\n"
+        "       fpvrx [options] < capture.iq | ...\n"
+        "  --hackrf MHZ      open the HackRF directly, tuned to MHZ (auto-tunes from there)\n"
+        "  --scan            scan the analog channel plan at startup and lock onto the best video\n"
+        "                    (with --hackrf MHZ as the fallback if nothing is found)\n"
+        "  --bands LETTERS   bands to scan (ABEFRDUOLH)\n"
+        "  --scan-only       scan, print the results, exit\n"
+        "  --lna N --vga N --amp 0|1   starting gains (32, 30, 1)\n"
+        "  --no-auto-freq    don't re-centre the frequency\n"
+        "  --no-auto-gain    don't adjust LNA/VGA\n"
+        "  --center-ire X    video level to put at the band centre (40)\n"
+        "  --rms-target X    IQ level the gain control aims for, of 127 (40)\n"
+        "  --fs HZ           input sample rate (20e6)\n"
+        "  --bw HZ           video low-pass cutoff (4.6e6)\n"
+        "  --taps N          video FIR taps, odd, <=127 (49)\n"
+        "  --workers N       demod threads (4)\n"
+        "  --decoders N      colour decode threads (2)\n"
+        "  --invert 0|1      force video polarity (auto)\n"
+        "  --mono            no colour decoding\n"
+        "  --sat X           saturation (1.0)    --tint DEG  hue (0)\n"
+        "  --black IRE       black level (7.5)   --white IRE white level (100)\n"
+        "  --vstart N        first field line shown (20)   --vlines N  lines per field (240)\n"
+        "  --hstart N        first sample shown (148)      --width N   samples shown (740)\n"
+        "  --weave           weave fields instead of line-doubling\n"
+        "  --swap-fields     swap field order\n"
+        "  --no-chroma-avg   no vertical chroma averaging\n"
+        "  --snap FILE --snap-frame N   save output frame N as PPM\n"
+        "  --null            don't write video to stdout\n"
+        "  --quiet           no stats\n"
+        "output frame size: width x (2*vlines), rgb24, 59.94 fps\n");
+}
+
+int main(int argc, char **argv)
+{
+    static struct option lo[] = {
+        { "fs", 1, 0, 1 }, { "bw", 1, 0, 2 }, { "taps", 1, 0, 3 }, { "workers", 1, 0, 4 },
+        { "decoders", 1, 0, 5 }, { "invert", 1, 0, 6 }, { "mono", 0, 0, 7 }, { "sat", 1, 0, 8 },
+        { "tint", 1, 0, 9 }, { "black", 1, 0, 10 }, { "white", 1, 0, 11 }, { "vstart", 1, 0, 12 },
+        { "vlines", 1, 0, 13 }, { "hstart", 1, 0, 14 }, { "width", 1, 0, 15 }, { "weave", 0, 0, 16 },
+        { "swap-fields", 0, 0, 17 }, { "no-chroma-avg", 0, 0, 18 }, { "snap", 1, 0, 19 },
+        { "snap-frame", 1, 0, 20 }, { "null", 0, 0, 21 }, { "quiet", 0, 0, 22 }, { "help", 0, 0, 'h' },
+        { "hackrf", 1, 0, 30 }, { "lna", 1, 0, 31 }, { "vga", 1, 0, 32 }, { "amp", 1, 0, 33 },
+        { "no-auto-freq", 0, 0, 34 }, { "no-auto-gain", 0, 0, 35 }, { "center-ire", 1, 0, 36 },
+        { "rms-target", 1, 0, 37 }, { "scan", 0, 0, 38 }, { "bands", 1, 0, 39 }, { "scan-only", 0, 0, 40 },
+        { 0, 0, 0, 0 } };
+    int do_scan = 0, scan_only = 0;
+    int o;
+    while ((o = getopt_long(argc, argv, "h", lo, NULL)) != -1) {
+        switch (o) {
+        case 1: C.fs = atof(optarg); break;
+        case 2: C.vid_bw = atof(optarg); break;
+        case 3: C.taps = atoi(optarg) | 1; break;
+        case 4: C.workers = atoi(optarg); break;
+        case 5: C.decoders = atoi(optarg); break;
+        case 6: C.invert = atoi(optarg); break;
+        case 7: C.colour = 0; break;
+        case 8: C.sat = atof(optarg); break;
+        case 9: C.tint = atof(optarg); break;
+        case 10: C.black = atof(optarg); break;
+        case 11: C.white = atof(optarg); break;
+        case 12: C.vstart = atoi(optarg); break;
+        case 13: C.vlines = atoi(optarg); break;
+        case 14: C.hstart = atoi(optarg); break;
+        case 15: C.width = atoi(optarg); break;
+        case 16: C.weave = 1; break;
+        case 17: C.swap = 1; break;
+        case 18: C.chroma_avg = 0; break;
+        case 19: C.snap = optarg; break;
+        case 20: C.snap_frame = atoi(optarg); break;
+        case 21: C.nulout = 1; break;
+        case 22: C.quiet = 1; break;
+        case 30: C.freq = atof(optarg) * 1e6; break;
+        case 31: C.lna = atoi(optarg); break;
+        case 32: C.vga = atoi(optarg); break;
+        case 33: C.amp = atoi(optarg) ? 1 : 0; break;
+        case 34: C.auto_freq = 0; break;
+        case 35: C.auto_gain = 0; break;
+        case 36: C.center_ire = atof(optarg); break;
+        case 37: C.rms_target = atof(optarg); break;
+        case 38: do_scan = 1; break;
+        case 39: g_bands = optarg; break;
+        case 40: do_scan = scan_only = 1; break;
+        default: usage(); return o == 'h' ? 0 : 1;
+        }
+    }
+    if (C.taps > HIST - 1) C.taps = HIST - 1;
+    if (C.workers < 1) C.workers = 1;
+    if (C.decoders < 1) C.decoders = 1;
+    if (C.hstart < 8) C.hstart = 8;
+    if (C.hstart + C.width > SPL - 8) C.width = SPL - 8 - C.hstart;
+    if (C.vstart + C.vlines > FLINES) C.vlines = FLINES - C.vstart;
+    if (C.snap && C.snap_frame < 0) C.snap_frame = 60;
+
+    g_debug = getenv("FPVRX_DEBUG") != NULL;
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGINT, on_signal);
+    signal(SIGTERM, on_signal);
+    Lin = C.fs * SPL / (4 * FSC);
+    design_fir();
+
+    slots = calloc(NSLOT, sizeof(slot_t));
+    fields = calloc(NFIELD, sizeof(field_t));
+    acc = calloc(ACAP, sizeof(float));
+    if (!slots || !fields || !acc) { fprintf(stderr, "out of memory\n"); return 1; }
+    for (int i = 0; i < NFIELD; i++) {
+        fields[i].rgb = calloc((size_t)C.vlines * C.width * 3, 1);
+        fields[i].seq = -1;
+    }
+
+    if (!C.quiet)
+        fprintf(stderr, "fpvrx: fs %.3f MS/s, %.2f samples/line, %d demod + %d decode threads, out %dx%d rgb24\n",
+                C.fs / 1e6, Lin, C.workers, C.decoders, C.width, 2 * C.vlines);
+
+    if ((C.freq > 0 || do_scan) && !open_hackrf()) return 1;
+    pthread_t rd, sy, wr, ct, wk[64], dc[64];
+    decoders_alive = C.decoders;
+    for (int i = 0; i < C.workers && i < 64; i++) pthread_create(&wk[i], NULL, worker_thr, NULL);
+    pthread_create(&sy, NULL, sync_thr, NULL);
+    for (int i = 0; i < C.decoders && i < 64; i++) pthread_create(&dc[i], NULL, decoder_thr, NULL);
+    /* the writer starts first so the scan view is on screen while scanning */
+    if (!scan_only) pthread_create(&wr, NULL, writer_thr, NULL);
+
+    if (do_scan) {
+        double fallback = C.freq;
+        for (;;) {
+            double f = scan_channels();
+            char lab[96];
+            if (f > 0) {
+                C.freq = f;
+                chan_label(f, lab, sizeof lab);
+                if (!C.quiet) fprintf(stderr, "fpvrx: scan  -> %s\n", lab);
+                ui_row(0, 0, "", UI_DIM);
+                ui_row(2, 0, "", UI_DIM);
+                pthread_mutex_lock(&uimx);
+                snprintf(UI.row[1], sizeof UI.row[1], "%s", lab);
+                UI.col[1] = UI_GOOD;
+                pthread_mutex_unlock(&uimx);
+                ui_set(1, "VIDEO FOUND", "locking on", 1.0);
+                break;
+            }
+            if (fallback > 0) {
+                C.freq = fallback;
+                chan_label(fallback, lab, sizeof lab);
+                if (!C.quiet) fprintf(stderr, "fpvrx: scan  no video found; using %s\n", lab);
+                ui_set(1, "NO ANALOG VIDEO FOUND", "using the requested frequency", -1);
+                break;
+            }
+            if (!C.quiet) fprintf(stderr, "fpvrx: scan  no analog video found\n");
+            if (scan_only || g_stop) break;
+            ui_set(1, "NO ANALOG VIDEO FOUND", "is the VTX on?  rescanning in 2 s", -1);
+            ms_sleep(2000);
+        }
+        if (scan_only || g_stop || C.freq <= 0) {
+            hackrf_stop_rx(hdev); hackrf_close(hdev); hackrf_exit();
+            return C.freq > 0 ? 0 : 2;
+        }
+        apply_freq(C.freq);
+        ms_sleep(1000);                       /* leave the result on screen briefly */
+        discard_bytes(RING / 2 > rhead - rtail ? rhead - rtail : RING / 2);
+        discard_bytes((size_t)1536 << 10);
+        ui_set(0, NULL, NULL, -1);
+    }
+
+    if (hdev && (C.auto_freq || C.auto_gain)) pthread_create(&ct, NULL, ctl_thr, NULL);
+    pthread_create(&rd, NULL, reader_thr, NULL);
+
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    long pb = 0, pf = 0;
+    for (;;) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_sec += 1;
+        pthread_mutex_lock(&mx);
+        int done = writer_done;
+        if (!done) pthread_cond_timedwait(&cv, &mx, &ts);
+        done = writer_done;
+        pthread_mutex_unlock(&mx);
+        if (done || g_stop) break;
+        struct timespec t1;
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        double dt = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) * 1e-9;
+        if (dt < 1.0) continue;
+        t0 = t1;
+        long b = st_blocks, f = st_fields;
+        if (!C.quiet) {
+            double bu = st_burst_n > 0 ? st_burst / st_burst_n : 0;
+            st_burst = 0; st_burst_n = 0;
+            if (hdev)
+                fprintf(stderr, "fpvrx: %4.1f MS/s %3.0f f/s drop %ld %s burst %4.1f | %.3f MHz off %+5.0f kHz | LNA %2d VGA %2d rms %3.0f SNR %4.1f dB | ovf %ld\n",
+                        (b - pb) * (double)BLK / dt / 1e6, (f - pf) / dt, (long)st_fdrop,
+                        sy_locked ? "LOCK" : "hunt", bu, cur_freq / 1e6, ct_off / 1e3,
+                        cur_lna, cur_vga, ct_rms, ct_snr, (long)st_ovf);
+            else
+                fprintf(stderr, "fpvrx: %5.1f MS/s  %3.0f fields/s  drop %ld  %s pol %+d  L %.2f  sync-blank %.3f  burst %.1f IRE  relock %ld  backlog %ld\n",
+                        (b - pb) * (double)BLK / dt / 1e6, (f - pf) / dt, (long)st_fdrop,
+                        sy_locked ? "LOCK" : "hunt", sy_pol, sy_L, sy_blank - sy_tip, bu,
+                        (long)st_relock, (long)st_rwait);
+        }
+        pb = b; pf = f;
+    }
+
+    pthread_mutex_lock(&mx);
+    quit = 1;
+    wake();
+    pthread_mutex_unlock(&mx);
+    if (hdev) {
+        hackrf_stop_rx(hdev);
+        hackrf_close(hdev);
+        hackrf_exit();
+        if (!C.quiet) fprintf(stderr, "fpvrx: HackRF closed (last: %.3f MHz, LNA %d, VGA %d)\n", cur_freq / 1e6, cur_lna, cur_vga);
+    }
+    (void)rd; (void)sy; (void)wr; (void)ct;
+    /* all output is written once the writer is done; remaining threads end with the process */
+    return 0;
+}
