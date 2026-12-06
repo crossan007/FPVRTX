@@ -2,7 +2,7 @@
 
 fpvrx turns a HackRF One into a receiver for **analog FPV drone video** (5.8 GHz FM, NTSC). It finds the drone's channel on its own and shows the picture live in its own window, with an on-screen signal meter and receiver stats. It can also record to H.265/H.264.
 
-It's a single C program. The decoding work is spread over several CPU cores, so it runs comfortably on older CPUs that can't keep up with SDRangel at 20 MS/s: about half a core on a Xeon E5-2650 v2.
+It's a single C program. The decoding work is spread over several CPU cores, so it runs comfortably on older CPUs that can't keep up with SDRangel at 20 MS/s: about two cores' worth on a Xeon E5-2650 v2 (2013, no AVX2).
 
 ## What you need
 
@@ -114,7 +114,7 @@ There are also copies of copies (the video window inside itself, the goggles ins
 
 - **No clock sync is needed**, and it doesn't matter when the flash window really updated: every copy is timed against the direct view in the same camera picture. Each block row is timed by when its own line arrived, so the camera's top-to-bottom scan doesn't bias the result.
 - **The goggles draw each line as it arrives; fpvrx shows whole frames.** So the difference depends on where the flash sits in the camera's view: near the top it's up to one field (~16 ms) larger than near the bottom. Mid-height gives a fair figure.
-- **To measure fullscreen, put the flash window on another monitor.** KWin shows frames mid-refresh only while nothing else on that monitor is changing, and the flash window changes 30 times a second. Start with `FULLSCREEN=1`, drag the flash window to a second monitor, click the video to focus it, and aim the camera at both. The delays are counted from when the flash lights up, so the second monitor's own lag doesn't count. Measured here: about 61 ms fullscreen with tearing (71 with `--no-slices`; 67 in an earlier run before slices), 82–91 ms fullscreen locked to the refresh (flash on the same monitor), 94–96 ms windowed. At 100 Hz instead of 60 the fullscreen figure didn't measurably change (65–69 ms): with tearing there's no refresh to wait for. The analog goggles, in view at the same time, measured about 24 ms.
+- **To measure fullscreen, put the flash window on another monitor.** KWin shows frames mid-refresh only while nothing else on that monitor is changing, and the flash window changes 30 times a second. Start with `FULLSCREEN=1`, drag the flash window to a second monitor, click the video to focus it, and aim the camera at both. The delays are counted from when the flash lights up, so the second monitor's own lag doesn't count. Measured here: about 50 ms fullscreen with tearing (61 with stock libhackrf's larger USB transfers, 71 with `--no-slices` as well), 82–91 ms fullscreen locked to the refresh (flash on the same monitor), 94–96 ms windowed. At 100 Hz instead of 60 the fullscreen figure didn't measurably change (65–69 ms): with tearing there's no refresh to wait for. The analog goggles, in view at the same time, measured about 24 ms.
 - **To compare two displays,** run `PLAYER=both ./fpv.sh`: fpvrx's window and an ffplay window show the same frames side by side, and each gets its own copy.
 - **One reading covers 4 s.** The monitor (60 Hz) and the camera (59.94 Hz) drift past each other every ~17 s, so readings vary by a few ms; average several log lines.
 
@@ -197,6 +197,39 @@ The receiver itself adds about 2 ms of delay to a field's last line (the `lag` s
 ```
 
 The automatic dumps hold only the 2 s before a problem, and decoding one starts the receiver fresh. A problem that builds up over a run needs `--capture FILE` on the live run: it writes every sample (40 MB/s) for the whole run, and decoding that file goes through the same states as the live receiver did.
+
+## Design decisions
+
+What was chosen, why, and what was measured or went wrong to settle it. The figures are from one setup: a Xeon E5-2650 v2, KDE on Wayland, a 100 Hz monitor, and a 5.8 GHz VTX on R8. Latency is glass to glass, measured with the [latency test](#latency-test); the analog goggles beside it read about 23 ms.
+
+### Latency
+
+- **fpvrx shows video in its own window instead of piping it to a player.** ffplay queues frames and waits for the screen refresh; fpvrx's window hands each picture to the compositor the moment it's ready, with no queue, and asks for tearing so a fullscreen frame goes up mid-refresh instead of waiting. Windowed, it was ~15 ms faster than ffplay; fullscreen with tearing saves another 15–28 ms. GPU drawing (`--gl`) was tried and measured no faster on KWin, so shared memory is the default.
+- **A field goes out in slices as its lines arrive, not as a finished frame.** The top of the picture is on screen while the bottom is still on the air: 61 ms against 71 for whole frames. Every stage works on rows and may use only rows above, so the pixels are identical either way; the tests compare the two byte for byte.
+- **libhackrf is built in, with 32 KiB USB transfers instead of 256 KiB.** Nothing can start on a sample before its USB transfer completes, and stock libhackrf fixes the transfer at 6.55 ms of samples when it's compiled, with no setting to change it. Smaller transfers cut that to 0.82 ms: 50 ms against 61. The cost is CPU (about 2 cores against 1.4) for more, smaller pieces of work. The HackRF's firmware sends 16 KiB at a time, so half the current size is the floor.
+- **Noise reduction and deinterlacing look only at past fields.** Waiting for the next field would add 17 ms, so neither does.
+- **Every per-pixel loop is kept plain enough for the compiler to vectorise, and split over a thread pool.** The first colour comb, with branches inside its loops, took 11 ms a field; with deinterlacing it nearly doubled the lag, from about 16 to 30 ms. Each now takes about 1 ms.
+
+### Picture
+
+- **The channel filter's width follows the transmitter.** A narrow filter before the FM detector cuts noise on weak signals: 10–32% fewer sparkles on the weak recordings. But a fixed ±5.5 MHz wiped the colour off a transmitter with wider deviation, so the cutoff tracks the measured deviation. A filter that follows the carrier's frequency was tried and did no better.
+- **FM click suppression was tried and dropped.** It made no visible difference on weak recordings: the sparkles there are ordinary FM noise below threshold, not isolated clicks. Temporal sparkle repair, which replaces a dot from earlier fields where the picture is still, does help.
+- **Noise thresholds come from the rows just above, in the same field.** Taking them from the previous field lagged behind fades: 13% more grain and 49% more sparkle on a weak recording.
+- **Filters were tuned against measurements, not by eye:** false colour on white OSD text, edge sharpness, grain, and sparkle counted as isolated dots. An earlier sparkle measure counted picture edges too and hid a halving of real sparkle.
+
+### Signal and sync
+
+- **One noisy measurement never moves the line timing on its own.** Snapping to single edges made alternate lines shift left and right on weak signals. Outliers count only when four agree, and the tracking loop slows as the timing gets noisier.
+- **An out-of-place vertical sync needs a second one a field later.** In a deep fade, noise looks like vertical sync. Accepting it produced slivers of fields, up to 73 fields a second and a jumping picture.
+- **The channel scan picks the strongest channel with video, by power, not by SNR.** A neighbouring channel 8 MHz off reads a higher SNR than the right one.
+- **Frequency tracking only acts on strong, consistent readings** (SNR above 20 dB, three readings within 150 kHz). Below that the offset estimate is biased by noise and reflections, and it wandered ±300 kHz while walking around.
+- **Automatic gain stops at a ceiling.** Past it the receiver's own noise dominates, so chasing a fade with more gain only clips when the signal returns. The one-off gain scan after locking compares settings only while the level holds steady, because a moving drone fades 10–20 dB between readings.
+
+### Robustness
+
+- **USB bandwidth is checked, and a shortfall gets a red warning on screen.** With a webcam streaming on the same hub, the HackRF delivered 19.3–19.5 of 20 MS/s; nothing overflowed anywhere, and it looked like a sync problem.
+- **Sample positions are counted in double precision.** A position summed in single precision lost accuracy as the count grew: the picture slid sideways from the first minute and sync collapsed after 54 s. Short test captures never showed it; there's now a test that starts its sample count 150 s in.
+- **Recordings are fragmented MP4,** so a file cut off by a crash still plays. NVIDIA's encoder is used when present, to keep the CPU free for decoding.
 
 ## Tests
 
