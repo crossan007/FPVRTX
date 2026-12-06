@@ -111,9 +111,9 @@ def snapshot(iq, frame, tmp, *args, env=None):
     return np.asarray(Image.open(path).convert("RGB")).astype(np.float64) if os.path.exists(path) else None
 
 
-def line_jitter(iq):
+def line_jitter(iq, env=None):
     """line-to-line timing jaggedness from the h-sync tracker (debug "T t in_v" lines), in output px"""
-    err = run(iq, "--null", debug=2).stderr.decode(errors="replace")
+    err = run(iq, "--null", debug=2, env=env).stderr.decode(errors="replace")
     d = np.array([[float(a), int(b)] for a, b in re.findall(r"^T (\S+) (\d)$", err, re.M)])
     if len(d) < 500:
         return None
@@ -125,9 +125,9 @@ def line_jitter(iq):
     return {"std": r.std(), "p99": np.percentile(np.abs(r), 99), "over1": np.mean(np.abs(r) > 1) * 100, "n": len(r)}
 
 
-def fields(iq):
+def fields(iq, env=None):
     """field list from the sync stage (debug "field N: L lines, parity P"), first/last dropped"""
-    err = run(iq, "--null", debug=1).stderr.decode(errors="replace")
+    err = run(iq, "--null", debug=1, env=env).stderr.decode(errors="replace")
     f = [(int(a), int(b)) for a, b in re.findall(r"^field \d+: (\d+) lines, parity (\d+)", err, re.M)]
     return f[1:-1]
 
@@ -163,16 +163,16 @@ def check_ramp(name, img):
     check(name, ok, f"linearity r={corr:.4f} (>0.995), black {y[0]:.0f} (<30), white {y[-1]:.0f} (>215)")
 
 
-def check_jitter(name, iq, std_max, over1_max):
-    j = line_jitter(iq)
+def check_jitter(name, iq, std_max, over1_max, env=None):
+    j = line_jitter(iq, env)
     if j is None:
         return report(name, "FAIL", "no line timing output (no lock?)")
     ok = j["std"] <= std_max and j["over1"] <= over1_max
     check(name, ok, f"std {j['std']:.3f} px (<= {std_max}), lines off >1px {j['over1']:.3f}% (<= {over1_max}%)")
 
 
-def check_fields(name, iq, good_min):
-    f = fields(iq)
+def check_fields(name, iq, good_min, env=None):
+    f = fields(iq, env)
     if len(f) < 10:
         return report(name, "FAIL", f"only {len(f)} fields")
     good = np.mean([n in (269, 270) for n, _ in f]) * 100
@@ -279,6 +279,20 @@ def main():
         check_jitter("line jitter, clean", synth("bars", 1.0, 30, 6), 0.05, 0.0)
         check_jitter("line jitter, very noisy (6 dB)", synth("bars-n6", 0.6, 6, 6, amp=3), 0.15, 0.05)
         check_fields("fields, clean", synth("bars", 1.0, 30, 6), 95)
+        # minutes into a run: sample positions past 2^31. Edge positions once summed in float
+        # there, and the picture slid and washed out from ~10 s, then lost sync at 54 s.
+        late = {"FPVRX_SAMPLE0": "3000000000"}
+        check_jitter("line jitter, 150 s into a run", synth("bars-n6", 0.6, 6, 6, amp=3), 0.15, 0.05, env=late)
+        check_fields("fields, 150 s into a run", synth("bars", 1.0, 30, 6), 95, env=late)
+        bars = synth("bars", 1.0, 30, 6)
+        os.makedirs(os.path.join(tmp, "late"), exist_ok=True)
+        p0, p1 = snapshot(bars, 40, tmp), snapshot(bars, 40, os.path.join(tmp, "late"), env=late)
+        if p0 is None or p1 is None:
+            report("picture, 150 s into a run", "FAIL", "no picture")
+        else:
+            mse = np.mean((p0 - p1) ** 2)
+            psnr = math.inf if mse == 0 else 10 * math.log10(255 ** 2 / mse)
+            check("picture, 150 s into a run", psnr >= 50, f"PSNR {psnr:.1f} dB vs the same decode from sample 0 (>= 50)")
 
     good = real("drone-good.iq")
     if group("real: strong signal"):

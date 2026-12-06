@@ -504,6 +504,79 @@ static long dpos = 0;
 static int dumping = 0;
 static pthread_mutex_t dmx = PTHREAD_MUTEX_INITIALIZER;
 
+/* --capture FILE: every block the reader hands on, for the whole run, so a live failure can be
+   decoded again offline from the same samples (a 2 s dump can't show what came before it).
+   40 MB/s. A queue between the reader and the disk keeps a slow write from stalling the reader;
+   blocks it can't take are counted, not waited for. */
+#define CAPN 128                        /* queued blocks: 32 MB, 0.8 s */
+static const char *cap_path = NULL;
+static FILE *cap_f = NULL;
+static int8_t *cap_buf = NULL;
+static long cap_head = 0, cap_tail = 0, cap_drop = 0;
+static int cap_stop = 0;
+static double cap_t0 = 0;               /* wall time of the first captured sample */
+static pthread_t cap_thr_id;
+static pthread_mutex_t cmx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t ccv = PTHREAD_COND_INITIALIZER;
+
+static void cap_push(const int8_t *blk, double tarr)
+{
+    pthread_mutex_lock(&cmx);
+    if (cap_head == 0) cap_t0 = tarr > 0 ? tarr - BLK / C.fs + (wall_now() - mono_now()) : wall_now();
+    if (cap_head - cap_tail < CAPN) {
+        memcpy(cap_buf + (size_t)(cap_head % CAPN) * BLK * 2, blk, (size_t)BLK * 2);
+        cap_head++;
+        pthread_cond_signal(&ccv);
+    } else cap_drop++;
+    pthread_mutex_unlock(&cmx);
+}
+
+static void *cap_thr(void *arg)
+{
+    (void)arg;
+    pthread_mutex_lock(&cmx);
+    for (;;) {
+        while (cap_tail == cap_head && !cap_stop) pthread_cond_wait(&ccv, &cmx);
+        if (cap_tail == cap_head) break;
+        const int8_t *b = cap_buf + (size_t)(cap_tail % CAPN) * BLK * 2;
+        pthread_mutex_unlock(&cmx);
+        int ok = fwrite(b, (size_t)BLK * 2, 1, cap_f) == 1;   /* the slot stays ours until cap_tail moves */
+        pthread_mutex_lock(&cmx);
+        if (!ok) { logmsg("capture  write failed: %s; capture stopped\n", strerror(errno)); cap_stop = 1; cap_head = cap_tail; break; }
+        cap_tail++;
+    }
+    pthread_mutex_unlock(&cmx);
+    return NULL;
+}
+
+static int cap_open(void)
+{
+    if (!(cap_f = fopen(cap_path, "wb"))) { logmsg("capture  can't open %s: %s\n", cap_path, strerror(errno)); return 0; }
+    if (!(cap_buf = malloc((size_t)CAPN * BLK * 2))) { fclose(cap_f); cap_f = NULL; return 0; }
+    pthread_create(&cap_thr_id, NULL, cap_thr, NULL);
+    logmsg("capture  every block to %s (40 MB/s, 2.4 GB a minute)\n", cap_path);
+    return 1;
+}
+
+/* finish the file, and say how to line it up with this run's log */
+static void cap_close(void)
+{
+    if (!cap_f) return;
+    pthread_mutex_lock(&cmx);
+    cap_stop = 1;
+    pthread_cond_signal(&ccv);
+    pthread_mutex_unlock(&cmx);
+    pthread_join(cap_thr_id, NULL);
+    fclose(cap_f);
+    cap_f = NULL;
+    char ts[24];
+    fmt_clock(cap_t0, ts, sizeof ts);
+    logmsg("capture  %ld blocks (%.1f s) in %s, %ld dropped (disk too slow); its first sample arrived at %s: "
+           "a log line at time T is (T - that) s into the file (until a rescan pauses it)\n",
+           cap_tail, cap_tail * (double)BLK / C.fs, cap_path, cap_drop, ts);
+    logmsg("capture  decode it: ./fpvrx < %s  (or in real time: ./fpvrx --replay < %s)\n", cap_path, cap_path);
+}
+
 /* a rescan while live borrows the ring from the reader */
 static volatile int rd_pause = 0, rd_paused = 0;
 
@@ -533,6 +606,7 @@ static void *reader_thr(void *arg)
             }
             pthread_mutex_unlock(&dmx);
         }
+        if (cap_f) cap_push(s->raw + HIST * 2, rd_tarr);
         pthread_mutex_lock(&mx);
         s->seq = seq;
         s->tarr = g_live ? rd_tarr : 0;
@@ -686,7 +760,7 @@ static double hunt(long from, long to, float thr)
                 int w2 = run_below(j, thr, wmax + 1);
                 if (w2 >= wmin && w2 <= wmax) {
                     float a = SA(i - 1), b = SA(i);
-                    return (i - 1) + (a - thr) / (a - b);
+                    return (double)(i - 1) + (double)(a - thr) / (a - b);   /* see find_edge */
                 }
             }
         }
@@ -705,7 +779,10 @@ static double find_edge(double p, double W, float thr)
             int cnt = 0;
             for (int k = 0; k < need; k++) cnt += SA(i + k) < thr;
             if (cnt >= need * 8 / 10) {
-                double x = (i - 1) + (a - thr) / (a - b);
+                /* in double: (long) + (float) is a float sum in C, and a float holds a sample
+                   index only to 8 samples past 2^27 (6.7 s at 20 MS/s), 64 past 2^30 (54 s).
+                   That made the tracker coast ever more, and from 54 s lose lock for good. */
+                double x = (double)(i - 1) + (double)(a - thr) / (a - b);
                 double d = fabs(x - p);
                 if (d < bestd) { bestd = d; best = x; }
             }
@@ -4035,6 +4112,8 @@ static void usage(void)
         "  --tee             with --window, write the video to stdout as well (to compare with ffplay)\n"
         "  --gl              draw the window with the GPU: fullscreen, the compositor can then show each\n"
         "                    frame at once, mid-refresh (tearing), instead of at the next refresh\n"
+        "  --capture FILE    live: save every block of raw IQ for the whole run (40 MB/s, 2.4 GB a\n"
+        "                    minute), to decode a failure again offline from the same samples\n"
         "  --null            don't write video to stdout\n"
         "  --quiet           no stats\n"
         "output frame size: width x (2*vlines), rgb24, 59.94 fps (displayed at 4:3)\n");
@@ -4055,7 +4134,7 @@ int main(int argc, char **argv)
         { "dump-dir", 1, 0, 41 }, { "rec-dir", 1, 0, 42 }, { "record", 0, 0, 43 },
         { "rec-codec", 1, 0, 44 }, { "rec-osd", 0, 0, 45 }, { "rec-mode", 1, 0, 46 },
         { "bb-filter", 1, 0, 48 }, { "no-comb", 0, 0, 49 }, { "comb-core", 1, 0, 50 }, { "deint", 1, 0, 51 }, { "auto-rescan", 0, 0, 52 }, { "replay", 0, 0, 53 }, { "field-threads", 1, 0, 54 }, { "tnr", 1, 0, 55 }, { "chan-bw", 1, 0, 56 }, { "latency", 0, 0, 57 }, { "lat-t0", 1, 0, 58 },
-        { "window", 0, 0, 59 }, { "fullscreen", 0, 0, 60 }, { "win-height", 1, 0, 61 }, { "title", 1, 0, 62 }, { "tee", 0, 0, 63 }, { "gl", 0, 0, 64 }, { 0, 0, 0, 0 } };
+        { "window", 0, 0, 59 }, { "fullscreen", 0, 0, 60 }, { "win-height", 1, 0, 61 }, { "title", 1, 0, 62 }, { "tee", 0, 0, 63 }, { "gl", 0, 0, 64 }, { "capture", 1, 0, 65 }, { 0, 0, 0, 0 } };
     int do_scan = 0, scan_only = 0;
     int o;
     for (int n = 0; n < SPL; n++) { C4[n] = c4[n & 3]; S4[n] = s4[n & 3]; }
@@ -4121,6 +4200,7 @@ int main(int argc, char **argv)
         case 62: g_win_title = optarg; break;
         case 63: g_tee = 1; break;
         case 64: g_win = g_win_gl = 1; break;
+        case 65: cap_path = optarg; break;
         case 46:
             if (!strcmp(optarg, "clean") || !strcmp(optarg, "raw")) g_rec_mode = REC_CLEAN;
             else if (!strcmp(optarg, "stats")) g_rec_mode = REC_STATS;
@@ -4141,6 +4221,9 @@ int main(int argc, char **argv)
     if (C.snap && C.snap_frame < 0) C.snap_frame = 60;
 
     g_debug = getenv("FPVRX_DEBUG") ? atoi(getenv("FPVRX_DEBUG")) : 0;
+    /* debug: number the samples from here, as if this far into a run (positions are absolute
+       sample indices, so precision bugs show only after minutes; the tests use it) */
+    if (getenv("FPVRX_SAMPLE0")) acc_base = atol(getenv("FPVRX_SAMPLE0"));
     signal(SIGPIPE, SIG_IGN);
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
@@ -4263,6 +4346,7 @@ int main(int argc, char **argv)
     lat_file = !hdev;
     if (hdev) { pthread_t lt; pthread_create(&lt, NULL, lat_thr, NULL); }   /* latency test ('l') */
     if (lat_want && !scan_only) lat_set(1);
+    if (cap_path && hdev && !cap_open()) return 1;
     pthread_create(&rd, NULL, reader_thr, NULL);
 
     struct timespec t0;
@@ -4339,6 +4423,7 @@ int main(int argc, char **argv)
     }
     (void)rd; (void)sy; (void)wr; (void)ct;
     rec_shutdown();                               /* let ffmpeg finish the file */
+    cap_close();
     lat_set(0);                                   /* close the flash window */
     pthread_mutex_lock(&slmx);
     rec_side_close();

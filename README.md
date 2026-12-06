@@ -1,6 +1,6 @@
 # fpvrx
 
-fpvrx turns a HackRF One into a receiver for **analog FPV drone video** (5.8 GHz FM, NTSC). It finds the drone's channel on its own and shows the picture live through `ffplay`, with an on-screen signal meter and receiver stats. It can also record to H.265/H.264.
+fpvrx turns a HackRF One into a receiver for **analog FPV drone video** (5.8 GHz FM, NTSC). It finds the drone's channel on its own and shows the picture live in its own window, with an on-screen signal meter and receiver stats. It can also record to H.265/H.264.
 
 It's a single C program. The decoding work is spread over several CPU cores, so it runs comfortably on older CPUs that can't keep up with SDRangel at 20 MS/s: about half a core on a Xeon E5-2650 v2.
 
@@ -9,8 +9,9 @@ It's a single C program. The decoding work is spread over several CPU cores, so 
 - **A HackRF One** with libhackrf installed (`sudo apt install libhackrf0 hackrf`). The `-dev` headers aren't needed.
 - **A 5.8 GHz antenna, ideally circularly polarized, of the same handedness as the drone's antenna.**
   - FPV antennas often use **RP-SMA** connectors, but the HackRF has an **SMA** jack. The two screw together without the centre pins touching: you still get some signal, but it is weak and fades badly. Look inside both connectors: if both have a hole in the centre, you need an RP-SMA-to-SMA adapter.
-- **For display and recording:** `ffplay` and `ffmpeg` (`sudo apt install ffmpeg`).
-- **To build:** `gcc` and `make`.
+- **For display:** a Wayland desktop (the video window is fpvrx's own). Without Wayland, `ffplay` (`sudo apt install ffmpeg`).
+- **For recording:** `ffmpeg`.
+- **To build:** `gcc`, `make`, and the Wayland, EGL/GLES and xkbcommon development files (`sudo apt install libwayland-dev wayland-protocols libegl-dev libgles-dev libxkbcommon-dev`).
 - **To run the tests:** Python 3 with numpy, scipy and Pillow.
 
 ## Build
@@ -33,9 +34,11 @@ REC=1 ./fpv.sh                   # record from the start
 REC_MODE=clean ./fpv.sh          # record only the clean file (default: clean + "RX stats" files)
 ```
 
-`fpv.sh` runs `fpvrx` and pipes the video into `ffplay`. Extra arguments are passed through to `fpvrx` (see `./fpvrx --help`).
+`fpv.sh` runs `fpvrx`, which shows the video in its own window. Extra arguments are passed through to `fpvrx` (see `./fpvrx --help`).
 
-### Keys (in the terminal running fpv.sh)
+**For the lowest lag, go fullscreen (`f`).** The window hands each frame to the compositor as soon as it's decoded, with no queue. Windowed, the compositor waits for the next screen refresh: 15–28 ms. Fullscreen, KWin shows the frame at once, mid-refresh: about 2 ms, at the cost of a visible tear line that drifts slowly. In a camera test the window was ~15 ms faster than ffplay (94–96 against 97–118 ms glass to glass), before fullscreen.
+
+### Keys (in the terminal running fpv.sh, or in the video window)
 
 | key | action |
 |---|---|
@@ -48,7 +51,8 @@ REC_MODE=clean ./fpv.sh          # record only the clean file (default: clean + 
 | `l` | latency test on / off: opens a flashing window and measures its delayed copies (see [Latency test](#latency-test)) |
 | `b` | switch the HackRF baseband filter between 15 and 20 MHz (for A/B tests: the log prints the average SNR of each setting at every switch) |
 | `d` or Enter | save the last 2 s of raw radio signal (for debugging) |
-| `q` | quit (Ctrl-C works too; press it twice to force) |
+| `f` or F11 | fullscreen on / off (the video window; Esc also leaves fullscreen) |
+| `q` | quit (Ctrl-C works too; press it twice to force). Closing the window quits too. |
 
 ### Environment variables for fpv.sh
 
@@ -64,6 +68,8 @@ REC_MODE=clean ./fpv.sh          # record only the clean file (default: clean + 
 | `RECS` | `./recordings` | where recordings go |
 | `DUMPS` | `./dumps` | where raw-signal snapshots go (~84 MB each). Also saved automatically (with a `.txt` of the receiver state) when the signal gets weak (`-weak`, not when it vanishes) or when sync is lost although the signal is good (`-synclost`). |
 | `VLINES`, `WIDTH`, `SCALE` | 240, 740, 720 | lines per field, samples per line, window height |
+| `FULLSCREEN=1` | | start fullscreen (or press `f`) |
+| `PLAYER` | `native` | `native` (fpvrx's window; the default on Wayland), `ffplay` (piped into ffplay, the old way), `both` (the two side by side from the same frames, to compare them with the latency test) |
 
 ## What's on screen
 
@@ -77,7 +83,8 @@ REC_MODE=clean ./fpv.sh          # record only the clean file (default: clean + 
   |---|---|
   | SNR | video signal-to-noise ratio, measured on the sync pulses |
   | FPS | output frame rate (59.94 when locked) |
-  | LAG | time from the samples arriving over USB to the frame reaching ffplay. ffplay adds about 1–2 frames; the camera and VTX add their own delay. |
+  | LAG | time from the samples arriving over USB to the frame being handed to the display (about 10 ms) |
+  | DISP | with fpvrx's window: from that hand-over to the frame being on screen, as the compositor reports it (15–28 ms windowed, ~2 ms fullscreen). The camera, VTX and monitor add their own delay. |
   | AMP, LNA, VGA | current gain settings. For a few seconds after locking AMP reads **GAIN SCAN** (yellow) while the receiver compares LNA settings; the other stats stay live meanwhile. If the signal fades during the comparison, it keeps the old gains and retries later. |
   | BB | the HackRF baseband filter in MHz (shown once `BBF`/`--bb-filter` is set or `b` pressed) |
   | CH FILT, DEV | the channel filter's cutoff (± MHz, or `off`) and the transmitter's measured peak deviation |
@@ -92,7 +99,7 @@ REC_MODE=clean ./fpv.sh          # record only the clean file (default: clean + 
 
 Measures glass-to-glass latency of this receiver against analog goggles, camera and VTX included.
 
-1. Run `./fpv.sh` and press `l`. A second window opens and flashes black and white in a fixed pseudo-random order (30 changes a second; skip this if flashing light affects you).
+1. Run `./fpv.sh` and press `l` (in the terminal or the video window). A second window opens and flashes black and white in a fixed pseudo-random order (30 changes a second; skip this if flashing light affects you).
 2. Arrange the PC screen so that both windows are visible (Wayland won't let fpvrx place them), and put the goggles' screen beside it (EV800D: eyepiece off).
 3. Point the drone's camera so that it sees the flash window, our video window and the goggles' screen. The flash window should fill a fair part of the view, since its copy on the goggles is that view shrunk again.
 
@@ -107,6 +114,8 @@ There are also copies of copies (the video window inside itself, the goggles ins
 
 - **No clock sync is needed**, and it doesn't matter when the flash window really updated: every copy is timed against the direct view in the same camera picture. Each block row is timed by when its own line arrived, so the camera's top-to-bottom scan doesn't bias the result.
 - **The goggles draw each line as it arrives; fpvrx shows whole frames.** So the difference depends on where the flash sits in the camera's view: near the top it's up to one field (~16 ms) larger than near the bottom. Mid-height gives a fair figure.
+- **To measure fullscreen, put the flash window on another monitor.** KWin shows frames mid-refresh only while nothing else on that monitor is changing, and the flash window changes 30 times a second. Start with `FULLSCREEN=1`, drag the flash window to a second monitor, click the video to focus it, and aim the camera at both. The delays are counted from when the flash lights up, so the second monitor's own lag doesn't count. Measured here: about 67 ms fullscreen with tearing, 82–91 ms fullscreen locked to the refresh (flash on the same monitor), 94–96 ms windowed. At 100 Hz instead of 60 the fullscreen figure didn't measurably change (65–69 ms): with tearing there's no refresh to wait for. The analog goggles, in view at the same time, measured about 24 ms.
+- **To compare two displays,** run `PLAYER=both ./fpv.sh`: fpvrx's window and an ffplay window show the same frames side by side, and each gets its own copy.
 - **One reading covers 4 s.** The monitor (60 Hz) and the camera (59.94 Hz) drift past each other every ~17 s, so readings vary by a few ms; average several log lines.
 
 ## Recording
@@ -138,11 +147,13 @@ Recordings are MP4 files in `recordings/`, named like `fpv-20261205-214321-R8-59
 | `ovf` keeps rising | The CPU or USB can't keep up: close other heavy programs, or use a USB port on a different controller. |
 | recording says NVENC unavailable | The NVIDIA kernel driver and libraries don't match (common right after a driver update): reboot. It falls back to CPU H.264 meanwhile. |
 | ffplay window fails to open (GLX errors) | Under Wayland, `fpv.sh` sets `SDL_VIDEODRIVER=wayland`. Set it yourself if you run ffplay by hand. |
+| "can't connect to a Wayland display" | Not on a Wayland desktop: use `PLAYER=ffplay ./fpv.sh`. |
+| picture breaks up although the signal is good | Save it for analysis: `./fpv.sh 5917 --capture dumps/session.iq` records every sample of the run (2.4 GB a minute) so the failure can be decoded again offline; note the time it happened. |
 
 ## How it works
 
 ```
-HackRF ─USB─> ring buffer ─> reader ─> 4 demod workers ─> sync ─> 2 colour decoders ─> writer ─> stdout ─> ffplay
+HackRF ─USB─> ring buffer ─> reader ─> 4 demod workers ─> sync ─> 2 colour decoders ─> writer ─> window (or stdout ─> ffplay)
                 (level meter, arrival times)                                              └─> recorders ─> ffmpeg
           controller (1 Hz): frequency centring, gain scan    AGC (10 Hz): gain from the ADC level
 ```
@@ -165,7 +176,7 @@ The receiver itself adds about 12 ms of delay (the `lag` stat): samples are proc
    - adaptive line comb to separate colour from brightness (sharper detail, less false colour on edges than a horizontal filter); where neighbouring lines differ it falls back to the horizontal filter. The extra detail it recovers is kept only above the picture's own noise level (`--no-comb`, `--comb-core K`);
    - chroma low-pass, luma by chroma subtraction;
    - colour killer, vertical chroma averaging.
-4. **Writer:** temporal noise reduction: where the picture is still, each field is blended with the earlier ones, and sparkles (bright or coloured dots from a weak signal) are replaced, from the earlier fields where still and from the lines above and below where moving. It uses only past fields, so it adds no delay (`--tnr 0` turns it off). Then motion-adaptive deinterlacing at 59.94 fps: still areas (like the Betaflight OSD) get the missing lines from the previous field at full detail; moving areas are interpolated along edges. The motion threshold follows the picture noise; only past fields are used, so it adds no delay (`--deint bob|weave` for the old behaviours). Then it draws the on-screen display, and sends RGB frames to stdout and to the recorders.
+4. **Writer:** temporal noise reduction: where the picture is still, each field is blended with the earlier ones, and sparkles (bright or coloured dots from a weak signal) are replaced, from the earlier fields where still and from the lines above and below where moving. It uses only past fields, so it adds no delay (`--tnr 0` turns it off). Then motion-adaptive deinterlacing at 59.94 fps: still areas (like the Betaflight OSD) get the missing lines from the previous field at full detail; moving areas are interpolated along edges. The motion threshold follows the picture noise; only past fields are used, so it adds no delay (`--deint bob|weave` for the old behaviours). Then it draws the on-screen display, and sends RGB frames to its window (`display.c`: shared-memory buffers, scaled to 4:3 by the compositor, each frame committed as soon as it's ready), or to stdout, and to the recorders. `--gl` draws the window with the GPU instead; on this KWin it measured no faster.
 5. **Startup scan:**
    - surveys the 5.3–5.95 GHz channel plan in 16 MHz windows (channel power per 1 MHz);
    - checks the strongest candidates for NTSC sync;
@@ -176,12 +187,15 @@ The receiver itself adds about 12 ms of delay (the `lag` stat): samples are proc
    - when the signal sits near the ADC floor, raises the gain in one step, up to a ceiling beyond which more gain only adds noise;
    - switches the HackRF's amp off for very strong signals.
 
-`fpvrx` also decodes recorded captures from stdin (interleaved int8 IQ at 20 MS/s, as from `hackrf_transfer -r`):
+`fpvrx` also decodes recorded captures from stdin (interleaved int8 IQ at 20 MS/s, as from `hackrf_transfer -r`, the automatic dumps, or `--capture`):
 
 ```sh
+./fpvrx --window < capture.iq
 ./fpvrx < capture.iq | ffplay -f rawvideo -pixel_format rgb24 -video_size 740x480 -framerate 59.94 -i -
 ./fpvrx --null --snap frame.ppm --snap-frame 60 < capture.iq
 ```
+
+The automatic dumps hold only the 2 s before a problem, and decoding one starts the receiver fresh. A problem that builds up over a run needs `--capture FILE` on the live run: it writes every sample (40 MB/s) for the whole run, and decoding that file goes through the same states as the live receiver did.
 
 ## Tests
 
@@ -222,7 +236,8 @@ Debug environment variables:
 | file | purpose |
 |---|---|
 | `fpvrx.c` | the receiver |
-| `fpv.sh` | launcher: fpvrx → ffplay, with recording and dump directories |
+| `display.c`, `display.h` | its native Wayland video window (`--window`, `--gl`) |
+| `fpv.sh` | launcher: fpvrx in its own window (or piped into ffplay), with recording and dump directories |
 | `gen_test.py` | synthetic test-signal generator (NTSC colour bars, FM, noise) |
 | `gen_latency.py` | synthetic latency-test signal: a flashing patch and two delayed copies |
 | `gen_font.py` → `font.h` | on-screen fonts, pre-stretched for 4:3 display |
