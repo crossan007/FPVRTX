@@ -121,7 +121,7 @@ HackRF ─USB─> ring buffer ─> reader ─> 4 demod workers ─> sync ─> 2 
           controller (1 Hz): frequency centring, gain scan    AGC (10 Hz): gain from the ADC level
 ```
 
-The receiver itself adds about 10 ms of delay (the `lag` stat): samples are processed a USB transfer (6.55 ms) at a time, and each field's colour decoding and deinterlacing are split across 4 extra threads (`--field-threads`). `FPVRX_TIMING=1` shows where it goes.
+The receiver itself adds about 11 ms of delay (the `lag` stat): samples are processed a USB transfer (6.55 ms) at a time, and each field's colour decoding, noise reduction and deinterlacing are split across 4 extra threads (`--field-threads`). `FPVRX_TIMING=1` shows where it goes.
 
 1. **Demod** (per 131,072-sample block, one USB transfer from the HackRF, in parallel):
    - DC removal;
@@ -138,7 +138,7 @@ The receiver itself adds about 10 ms of delay (the `lag` stat): samples are proc
    - adaptive line comb to separate colour from brightness (sharper detail, less false colour on edges than a horizontal filter); where neighbouring lines differ it falls back to the horizontal filter. The extra detail it recovers is kept only above the picture's own noise level (`--no-comb`, `--comb-core K`);
    - chroma low-pass, luma by chroma subtraction;
    - colour killer, vertical chroma averaging.
-4. **Writer:** motion-adaptive deinterlacing at 59.94 fps: still areas (like the Betaflight OSD) get the missing lines from the previous field at full detail; moving areas are interpolated along edges. The motion threshold follows the picture noise; only past fields are used, so it adds no delay (`--deint bob|weave` for the old behaviours). Then it draws the on-screen display, and sends RGB frames to stdout and to the recorders.
+4. **Writer:** temporal noise reduction: where the picture is still, each field is blended with the earlier ones, and sparkles (bright or coloured dots from a weak signal) are replaced, from the earlier fields where still and from the lines above and below where moving. It uses only past fields, so it adds no delay (`--tnr 0` turns it off). Then motion-adaptive deinterlacing at 59.94 fps: still areas (like the Betaflight OSD) get the missing lines from the previous field at full detail; moving areas are interpolated along edges. The motion threshold follows the picture noise; only past fields are used, so it adds no delay (`--deint bob|weave` for the old behaviours). Then it draws the on-screen display, and sends RGB frames to stdout and to the recorders.
 5. **Startup scan:**
    - surveys the 5.3–5.95 GHz channel plan in 16 MHz windows (channel power per 1 MHz);
    - checks the strongest candidates for NTSC sync;

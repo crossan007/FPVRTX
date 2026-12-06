@@ -50,6 +50,7 @@ typedef struct {
     int taps, workers, decoders, invert, colour, vstart, vlines, hstart, width;
     int weave, chroma_avg, swap, nulout, snap_frame, quiet, comb;   /* weave: 0 adaptive, 1 weave, 2 bob */
     float core_k;         /* comb detail coring threshold, x noise sigma */
+    float tnr;            /* temporal noise reduction: weight of the running average where still (0 = off) */
     const char *snap;
     /* live HackRF */
     double freq;          /* Hz; 0 = read stdin */
@@ -62,7 +63,7 @@ static cfg_t C = {
     .fs = 20e6, .vid_bw = 4.6e6, .sat = 1.0, .black = 7.5, .white = 100.0, .tint = 0,
     .taps = 49, .workers = 4, .decoders = 2, .invert = -1, .colour = 1,
     .vstart = 20, .vlines = 240, .hstart = 148, .width = 740,
-    .weave = 0, .chroma_avg = 1, .comb = 1, .core_k = 2.0f, .swap = 0, .nulout = 0, .snap_frame = -1, .quiet = 0,
+    .weave = 0, .chroma_avg = 1, .comb = 1, .core_k = 2.0f, .tnr = 0.7f, .swap = 0, .nulout = 0, .snap_frame = -1, .quiet = 0,
     .snap = NULL,
     .freq = 0, .lna = 32, .vga = 30, .amp = 1, .auto_freq = 1, .auto_gain = 1,
     .center_ire = 40, .rms_target = 40, .deadband = 150e3,
@@ -1884,6 +1885,209 @@ static void deinterlace(uint8_t *frame, const dfield_t *c, const dfield_t *p1, c
     if (n > 200) deint_noise = 0.9f * deint_noise + 0.1f * hist_median(samp, n, 0.02f);
 }
 
+/* Temporal noise reduction and sparkle repair. Each field is blended with a running average of
+   the earlier fields of the same parity (same lines), where the picture is still. Weak FM signal
+   makes every pixel noisy and sprinkles impulses (sparkles, mostly coloured dots), so stillness is
+   judged on smoothed (3x3) luma differences, clipped, averaged over 9x5, against the field's noise
+   measured spatially (vertical Laplacian: independent of how much moves; the horizontal one is
+   useless, the video filter correlates neighbouring pixels). Per pixel, where still:
+     - close to the average (colour distance, max over R, G, B): blend, weight C.tnr;
+     - far from it, an outlier against the lines above and below, and the average fits them: a
+       sparkle, take the average;
+     - far from it otherwise: the average is wrong there (a small moving detail, or a sparkle that
+       slipped into it): keep the new pixel. Without this rule wrong averages froze into speckle.
+   Where moving: only a sparkle by space alone (far from the lines above and below, which agree
+   with each other) is replaced by their mean. Still areas, like the OSD with its 1-line strokes,
+   never use that rule.
+   Measured (Dec 2026, against --tnr 0): sparkle -26..-30% and grain -11% on the weak walk dumps,
+   sparkle -10% on drone-good; horizontal sharpness unchanged; no ghosting seen on motion. In a
+   deep fade the last picture shows through the noise for ~0.2 s. Past fields only: no delay. */
+typedef struct { float *rgb, *y; long seq; } tnr_acc_t;
+typedef struct {
+    uint8_t *rgb, *cin;         /* the field (written in place), and a copy of it as it came */
+    tnr_acc_t *a;
+    int W, NL, hist;
+    float *yc, *hc, *hp, *dh, *ns, *nsc;
+    int *nns;
+    float sd, thr, k, T0, T1, sthr;
+} tnr_ctx_t;
+
+/* pass A: luma, horizontal 3-sums of current and average, noise samples (row Laplacian) */
+static void tnr_pa(void *vc, int bi)
+{
+    tnr_ctx_t *t = vc;
+    const int W = t->W;
+    int k0, k1;
+    band(bi, t->NL, &k0, &k1);
+    for (int k = k0; k < k1; k++) {
+        const uint8_t *px = t->rgb + (size_t)k * W * 3;
+        float *yc = t->yc + (size_t)k * W, *hc = t->hc + (size_t)k * W, *hp = t->hp + (size_t)k * W;
+        const float *yp = t->a->y + (size_t)k * W;
+        memcpy(t->cin + (size_t)k * W * 3, px, (size_t)W * 3);
+        for (int x = 0; x < W; x++) yc[x] = 0.299f * px[3 * x] + 0.587f * px[3 * x + 1] + 0.114f * px[3 * x + 2];
+        hc[0] = 3 * yc[0]; hc[W - 1] = 3 * yc[W - 1];
+        for (int x = 1; x + 1 < W; x++) hc[x] = yc[x - 1] + yc[x] + yc[x + 1];
+        if (t->hist) {
+            hp[0] = 3 * yp[0]; hp[W - 1] = 3 * yp[W - 1];
+            for (int x = 1; x + 1 < W; x++) hp[x] = yp[x - 1] + yp[x] + yp[x + 1];
+        }
+    }
+}
+
+/* noise samples: the vertical Laplacian (field lines carry independent noise; neighbouring pixels
+   on a line don't, the video filter correlates them) */
+static void tnr_pn(void *vc, int bi)
+{
+    tnr_ctx_t *t = vc;
+    const int W = t->W, NL = t->NL;
+    int k0, k1;
+    band(bi, NL, &k0, &k1);
+    for (int k = k0; k < k1; k++) {
+        t->nns[k] = 0;
+        if (k == 0 || k + 1 >= NL) continue;
+        const float *yc = t->yc + (size_t)k * W, *yu = yc - W, *yd = yc + W;
+        const uint8_t *cc = t->cin + (size_t)k * W * 3, *cu = cc - W * 3, *cd = cc + W * 3;
+        float *ns = t->ns + (size_t)k * DSL, *nsc = t->nsc + (size_t)k * DSL;
+        int m = 0;
+        for (int x = 4 + (k & 7); x < W && m < DSL; x += 8) {
+            ns[m] = fabsf(yc[x] - 0.5f * (yu[x] + yd[x]));
+            float mc = 0;
+            for (int ch = 0; ch < 3; ch++) mc = fmaxf(mc, fabsf(cc[3 * x + ch] - 0.5f * (cu[3 * x + ch] + cd[3 * x + ch])));
+            nsc[m++] = mc;
+        }
+        t->nns[k] = m;
+    }
+}
+
+/* pass B: |3x3 mean difference|, clipped, horizontal 9-mean */
+static void tnr_pb(void *vc, int bi)
+{
+    tnr_ctx_t *t = vc;
+    const int W = t->W, NL = t->NL;
+    const float clip = 4.f * t->sd;
+    float d[W + 8];
+    int k0, k1;
+    band(bi, NL, &k0, &k1);
+    for (int k = k0; k < k1; k++) {
+        int ku = k > 0 ? k - 1 : k, kd = k + 1 < NL ? k + 1 : k;
+        const float *c0 = t->hc + (size_t)ku * W, *c1 = t->hc + (size_t)k * W, *c2 = t->hc + (size_t)kd * W;
+        const float *p0 = t->hp + (size_t)ku * W, *p1 = t->hp + (size_t)k * W, *p2 = t->hp + (size_t)kd * W;
+        for (int x = 0; x < W; x++)
+            d[x + 4] = fminf(clip, fabsf((c0[x] + c1[x] + c2[x]) - (p0[x] + p1[x] + p2[x])) * (1.f / 9));
+        for (int i = 0; i < 4; i++) { d[i] = d[4]; d[W + 4 + i] = d[W + 3]; }
+        float sm = 0, *dh = t->dh + (size_t)k * W;
+        for (int i = 0; i < 9; i++) sm += d[i];
+        for (int x = 0; x < W; x++) { dh[x] = sm * (1.f / 9); sm += d[x + 9] - d[x]; }
+    }
+}
+
+/* pass C: vertical 5-mean of the motion measure, then blend / repair, and update the average */
+static void tnr_pc(void *vc, int bi)
+{
+    tnr_ctx_t *t = vc;
+    const int W = t->W, NL = t->NL;
+    const float T0 = t->T0, T1 = t->T1, kmax = t->k, thr = t->thr;
+    int k0, k1;
+    band(bi, NL, &k0, &k1);
+    for (int k = k0; k < k1; k++) {
+        uint8_t *px = t->rgb + (size_t)k * W * 3;
+        float *ar = t->a->rgb + (size_t)k * W * 3, *ay = t->a->y + (size_t)k * W;
+        const uint8_t *cu = t->cin + (size_t)(k > 0 ? k - 1 : k) * W * 3;
+        const uint8_t *cd = t->cin + (size_t)(k + 1 < NL ? k + 1 : k) * W * 3;
+        const float *r[5];
+        for (int i = 0; i < 5; i++) {
+            int kk = k + i - 2;
+            kk = kk < 0 ? 0 : kk >= NL ? NL - 1 : kk;
+            r[i] = t->dh + (size_t)kk * W;
+        }
+        /* blend weight from the motion measure: a plain loop, vectorizes */
+        float wv[W];
+        if (t->hist) {
+            const float ks = kmax / (T1 - T0);
+            for (int x = 0; x < W; x++) {
+                float m = (r[0][x] + r[1][x] + r[2][x] + r[3][x] + r[4][x]) * 0.2f;
+                wv[x] = fminf(kmax, fmaxf(0.f, (T1 - m) * ks));
+            }
+        } else memset(wv, 0, sizeof wv);
+        /* per-pixel decisions as selects, not branches (on a noisy field they go either way), over
+           planar copies of the row so the loop vectorizes */
+        float C0[W], C1[W], C2[W], A0[W], A1[W], A2[W], M0[W], M1[W], M2[W], AG[W];
+        for (int x = 0; x < W; x++) {
+            C0[x] = px[3 * x]; C1[x] = px[3 * x + 1]; C2[x] = px[3 * x + 2];
+            A0[x] = ar[3 * x]; A1[x] = ar[3 * x + 1]; A2[x] = ar[3 * x + 2];
+            float u0 = cu[3 * x], u1 = cu[3 * x + 1], u2 = cu[3 * x + 2];
+            float d0 = cd[3 * x], d1 = cd[3 * x + 1], d2 = cd[3 * x + 2];
+            M0[x] = 0.5f * (u0 + d0); M1[x] = 0.5f * (u1 + d1); M2[x] = 0.5f * (u2 + d2);
+            AG[x] = fmaxf(fabsf(u0 - d0), fmaxf(fabsf(u1 - d1), fabsf(u2 - d2)));   /* above vs below */
+        }
+        const float h = 0.5f * thr, sthr = t->sthr;
+        for (int x = 0; x < W; x++) {
+            /* colour distances (max over R, G, B): most sparkles on a weak signal are coloured dots */
+            const float e = fmaxf(fabsf(C0[x] - A0[x]), fmaxf(fabsf(C1[x] - A1[x]), fabsf(C2[x] - A2[x])));     /* new vs average */
+            const float odd = fmaxf(fabsf(C0[x] - M0[x]), fmaxf(fabsf(C1[x] - M1[x]), fabsf(C2[x] - M2[x])));   /* new vs lines above/below */
+            const float fit = fmaxf(fabsf(A0[x] - M0[x]), fmaxf(fabsf(A1[x] - M1[x]), fabsf(A2[x] - M2[x])));   /* average vs them */
+            float w = wv[x];
+            /* still, far from the average: a sparkle (odd one out, and the average fits) takes the
+               average; otherwise the average is wrong here and the new pixel stays */
+            const float wf = (odd > h && fit < h) ? 1.f : 0.f;
+            w = (w > 0 && e > thr) ? wf : w;
+            /* moving (no usable history): a sparkle by space alone, far from the lines above and
+               below while they agree with each other, takes their mean */
+            const int sp = w == 0 && odd > sthr && AG[x] < 0.5f * sthr;
+            const float b0 = sp ? M0[x] : C0[x], b1 = sp ? M1[x] : C1[x], b2 = sp ? M2[x] : C2[x];
+            A0[x] = b0 + w * (A0[x] - b0); A1[x] = b1 + w * (A1[x] - b1); A2[x] = b2 + w * (A2[x] - b2);
+            ay[x] = 0.299f * A0[x] + 0.587f * A1[x] + 0.114f * A2[x];
+        }
+        for (int x = 0; x < W; x++) {
+            ar[3 * x] = A0[x]; ar[3 * x + 1] = A1[x]; ar[3 * x + 2] = A2[x];
+            px[3 * x] = clamp8(A0[x]); px[3 * x + 1] = clamp8(A1[x]); px[3 * x + 2] = clamp8(A2[x]);
+        }
+    }
+}
+
+static void tnr_field(uint8_t *rgb, int W, int NL, int parity, long seq)
+{
+    static tnr_acc_t acc[2];
+    static float *yc, *hc, *hp, *dh, *ns, *nsc;
+    static uint8_t *cin;
+    static int *nns;
+    if (!yc) {
+        size_t n = (size_t)W * NL;
+        for (int i = 0; i < 2; i++) {
+            acc[i].rgb = malloc(n * 3 * sizeof(float)); acc[i].y = malloc(n * sizeof(float)); acc[i].seq = -10;
+        }
+        yc = malloc(n * sizeof(float)); hc = malloc(n * sizeof(float)); hp = malloc(n * sizeof(float));
+        dh = malloc(n * sizeof(float)); ns = malloc((size_t)NL * DSL * sizeof(float)); nns = malloc(NL * sizeof(int));
+        nsc = malloc((size_t)NL * DSL * sizeof(float)); cin = malloc(n * 3);
+    }
+    tnr_acc_t *a = &acc[parity & 1];
+    tnr_ctx_t t = { rgb, cin, a, W, NL, a->seq == seq - 2, yc, hc, hp, dh, ns, nsc, nns, 0, 0, C.tnr, 0, 0, 0 };
+    par_for(NBAND, tnr_pa, &t);
+    par_for(NBAND, tnr_pn, &t);
+    int n = 0;
+    for (int k = 0; k < NL; k++) {
+        if (nns[k]) {
+            memmove(ns + n, ns + (size_t)k * DSL, nns[k] * sizeof(float));
+            memmove(nsc + n, nsc + (size_t)k * DSL, nns[k] * sizeof(float));
+            n += nns[k];
+        }
+    }
+    /* pixel noise sigma from the vertical Laplacian (var = 1.5 sigma^2; picture detail biases it
+       up a little); the 3x3-mean difference of two such fields has sigma*sqrt(2)/3 */
+    float sig = n > 200 ? hist_median(ns, n, 0.02f) / 0.6745f / 1.2247f : 4.f;
+    if (sig < 1.f) sig = 1.f;
+    t.sd = sig * 0.4714f;
+    t.T0 = 1.0f * t.sd + 1.f;
+    t.T1 = t.T0 + 1.5f * t.sd + 2.f;
+    /* sparkle test threshold, on the colour distance: from the same Laplacian over R, G, B (max) */
+    float sigc = n > 200 ? hist_median(nsc, n, 0.02f) / 0.6745f / 1.2247f : 6.f;
+    t.thr = fmaxf(16.f, 3.5f * sigc);
+    t.sthr = fmaxf(24.f, 4.f * sigc);
+    if (t.hist) par_for(NBAND, tnr_pb, &t);
+    par_for(NBAND, tnr_pc, &t);
+    a->seq = seq;
+}
+
 static void *writer_thr(void *arg)
 {
     (void)arg;
@@ -1950,6 +2154,7 @@ static void *writer_thr(void *arg)
         const double tw0 = last_field;
 
         int p = f->parity ^ C.swap;
+        if (C.tnr > 0) tnr_field(f->rgb, W, C.vlines, p, f->seq);
         if (C.weave == 0) {
             dfield_t t = dh[3]; dh[3] = dh[2]; dh[2] = dh[1]; dh[1] = dh[0]; dh[0] = t;
             memcpy(dh[0].rgb, f->rgb, (size_t)C.vlines * rowb);
@@ -3100,6 +3305,8 @@ static void usage(void)
         "  --no-chroma-avg   no vertical chroma averaging\n"
         "  --no-comb         separate colour with the horizontal filter only (no line comb)\n"
         "  --comb-core K     keep comb-recovered detail above K x the noise (2; 0 = all, sharper but grainier)\n"
+        "  --tnr K           temporal noise reduction and sparkle repair where the picture is still:\n"
+        "                    weight of the earlier fields, 0..0.9 (0.7; 0 = off)\n"
         "  --snap FILE --snap-frame N   save output frame N as PPM\n"
         "  --null            don't write video to stdout\n"
         "  --quiet           no stats\n"
@@ -3120,7 +3327,7 @@ int main(int argc, char **argv)
         { "rms-target", 1, 0, 37 }, { "scan", 0, 0, 38 }, { "bands", 1, 0, 39 }, { "scan-only", 0, 0, 40 },
         { "dump-dir", 1, 0, 41 }, { "rec-dir", 1, 0, 42 }, { "record", 0, 0, 43 },
         { "rec-codec", 1, 0, 44 }, { "rec-osd", 0, 0, 45 }, { "rec-mode", 1, 0, 46 },
-        { "bb-filter", 1, 0, 48 }, { "no-comb", 0, 0, 49 }, { "comb-core", 1, 0, 50 }, { "deint", 1, 0, 51 }, { "auto-rescan", 0, 0, 52 }, { "replay", 0, 0, 53 }, { "field-threads", 1, 0, 54 }, { 0, 0, 0, 0 } };
+        { "bb-filter", 1, 0, 48 }, { "no-comb", 0, 0, 49 }, { "comb-core", 1, 0, 50 }, { "deint", 1, 0, 51 }, { "auto-rescan", 0, 0, 52 }, { "replay", 0, 0, 53 }, { "field-threads", 1, 0, 54 }, { "tnr", 1, 0, 55 }, { 0, 0, 0, 0 } };
     int do_scan = 0, scan_only = 0;
     int o;
     for (int n = 0; n < SPL; n++) { C4[n] = c4[n & 3]; S4[n] = s4[n & 3]; }
@@ -3176,6 +3383,7 @@ int main(int argc, char **argv)
             else { logmsg("--deint adaptive|bob|weave\n"); return 1; }
             break;
         case 50: C.core_k = (float)atof(optarg); break;
+        case 55: C.tnr = fminf(0.9f, fmaxf(0.f, (float)atof(optarg))); break;
         case 46:
             if (!strcmp(optarg, "clean") || !strcmp(optarg, "raw")) g_rec_mode = REC_CLEAN;
             else if (!strcmp(optarg, "stats")) g_rec_mode = REC_STATS;
