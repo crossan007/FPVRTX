@@ -10,6 +10,7 @@
 #
 # env: LNA (0-40, step 8)  VGA (0-62, step 2)  AMP (0/1)  -- starting gains
 #      FIXED=1  disable auto frequency and gain
+#      BBF (HackRF baseband filter in MHz, e.g. 15; default 20 at 20 MS/s)
 #      VLINES (lines per field, 240)  WIDTH (samples per line shown, 740)
 #      SCALE (window height in px, 720)
 #      DUMPS (where raw-IQ snapshots go, ./dumps; ~84 MB each)
@@ -35,7 +36,8 @@ DUMPS=${DUMPS:-$DIR/dumps}   # raw-IQ snapshots: press Enter in this terminal, o
 RECS=${RECS:-$DIR/recordings}
 RECOPT=(--rec-dir "$RECS" --rec-codec "${REC_CODEC:-auto}" --rec-mode "${REC_MODE:-clean}")
 [[ "${REC:-0}" == 1 ]] && RECOPT+=(--record)
-[[ -x "$FPVRX" ]] || { echo "build first: gcc -O3 -march=native -ffast-math -pthread -o fpvrx fpvrx.c -lm -l:libhackrf.so.0" >&2; exit 1; }
+[[ -n "${BBF:-}" ]] && RECOPT+=(--bb-filter "$BBF")
+[[ -x "$FPVRX" ]] || { echo "build first: make" >&2; exit 1; }
 
 if [[ "$ARG" == scan ]]; then
   SRC=(--scan)

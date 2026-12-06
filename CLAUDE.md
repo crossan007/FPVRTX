@@ -52,6 +52,8 @@ Pipeline: `rx_cb` → ring buffer → `reader_thr` → `worker_thr`/`demod` ×4 
 - **Don't choose scan winners by SNR.** An off-channel neighbour 8 MHz away can read higher.
 - **The AGC must not chase fades** beyond the gain ceiling. Above it, the receiver's own noise dominates and extra gain only clips when the signal returns.
 - **ffplay needs `-autoexit`,** or quitting fpvrx leaves the window and fpv.sh hanging.
+- **The vsync detector must not latch.** A run of more than 12 consecutive lines flagged as vsync is noise, not vsync: `sync_thr` drops it (`vrun`) and resets `in_v`. Reset the run counter on every unflagged line, or one long run suppresses every later vsync.
+- **FM click suppression was tried and dropped** (Dec 2026): amplitude-weighted normalised convolution and neighbour repair made no visible difference on the weak walk dump. The speckle there is ordinary below-threshold FM noise. An unregularised version also blew up, because FIR(w) nears 0 with negative taps, and broke vsync. Measure the picture against a frame, not only a metric, before trying again.
 - **Fonts are pre-stretched ×1.156 horizontally,** because the 740×480 frame is displayed at 4:3. Regenerate them with `gen_font.py` (font_xs / font_row / font_s / font_l).
 
 ## Debug aids

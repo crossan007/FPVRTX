@@ -50,6 +50,7 @@ REC_MODE=both ./fpv.sh           # record a clean file and an "RX stats" file
 |---|---|---|
 | `LNA`, `VGA`, `AMP` | 32, 30, 1 | starting gains (LNA 0–40 in steps of 8, VGA 0–62 in steps of 2, amp 0/1) |
 | `FIXED=1` | | turn off automatic frequency and gain control |
+| `BBF` | 20 | HackRF baseband (anti-alias) filter in MHz; libhackrf rounds down to its steps (…, 10, 12, 14, 15, 20, 24, 28) |
 | `REC=1` | | record from the start |
 | `REC_MODE` | `clean` | `clean`, `stats` or `both` |
 | `REC_CODEC` | `auto` | `auto`, `hevc`, `h264`, `x265`, `x264` |
@@ -69,7 +70,7 @@ REC_MODE=both ./fpv.sh           # record a clean file and an "RX stats" file
   | SNR | video signal-to-noise ratio, measured on the sync pulses |
   | fps | output frame rate (59.94 when locked) |
   | lag | time from the samples arriving over USB to the frame reaching ffplay. ffplay adds about 1–2 frames; the camera and VTX add their own delay. |
-  | amp, LNA, VGA | current gain settings |
+  | AMP, LNA, VGA | current gain settings. For a few seconds after locking this reads **GAIN SCAN** (yellow) while the receiver compares LNA settings; the other stats stay live meanwhile. |
   | rms, clip | ADC level (of 127) and the fraction of samples clipping |
   | off | how far the signal is from the tuned frequency |
   | burst | colour burst strength (IRE) |

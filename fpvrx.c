@@ -51,6 +51,7 @@ typedef struct {
     double freq;          /* Hz; 0 = read stdin */
     int lna, vga, amp, auto_freq, auto_gain;
     double center_ire, rms_target, deadband;
+    double bbf;           /* HackRF baseband filter, Hz (0 = libhackrf default for fs) */
 } cfg_t;
 
 static cfg_t C = {
@@ -61,6 +62,7 @@ static cfg_t C = {
     .snap = NULL,
     .freq = 0, .lna = 32, .vga = 30, .amp = 1, .auto_freq = 1, .auto_gain = 1,
     .center_ire = 40, .rms_target = 40, .deadband = 150e3,
+    .bbf = 0,
 };
 
 /* ------------------------------------------------------------------ */
@@ -553,6 +555,9 @@ static field_t *acquire_field(int parity)
 {
     pthread_mutex_lock(&mx);
     field_t *f = &fields[fseq % NFIELD];
+    /* from a file there's no real-time deadline: wait for the decoders instead of dropping,
+       so the same input always gives the same output */
+    while (!hdev && f->state != S_FREE && !quit && decoders_alive > 0) pthread_cond_wait(&cv, &mx);
     if (f->state != S_FREE) {
         st_fdrop++;
         pthread_mutex_unlock(&mx);
@@ -592,6 +597,7 @@ static void *sync_thr(void *arg)
     double t = 0, L = Lin, tip = 0, blank = 0, hunt_from = 0, wavg = 4.7e-6 * C.fs;
     int outl = 0, vfree = 2, fpar = 0;
     double oe[8] = { 0 }, ev = 0;
+    int vrun = 0;
     const double W = 1.5e-6 * C.fs;
     field_t *cf = acquire_field(0);
     float line[SPL];
@@ -687,6 +693,10 @@ static void *sync_thr(void *arg)
             for (int n = SPL / 2; n < SPL; n++) c2 += line[n] < -20.f;
             int bf = c1 > SPL / 4, bs = c2 > SPL / 4;
 
+            /* a vertical interval flags ~3 lines; dozens in a row mean the levels are wrong (or it's
+               noise), and treating them as vsync would freeze the level tracking for good */
+            vrun = (bf || bs) ? vrun + 1 : 0;
+            if (vrun > 12) { bf = bs = 0; in_v = 0; }
             if (bf || bs) {
                 in_v = 1; last_bf = bf; last_bs = bs;
             } else {
@@ -704,7 +714,7 @@ static void *sync_thr(void *arg)
                         fpar = parity;
                         st_fields++;
                     }
-                } else if (lb - lt > 0) {
+                } else if (lb - lt > 0 && fabs(lb) < M_PI && fabs(lt) < M_PI) {
                     tip += 0.05 * (lt - tip);
                     blank += 0.05 * (lb - blank);
                     lm.tipvar += tip_var(t); lm.tipn++;
@@ -1000,6 +1010,7 @@ static void ms_sleep(int ms);
 static void chan_label(double hz, char *out, size_t n);  /* defined with the band plan */
 static int cur_lna, cur_vga, cur_amp;
 static volatile double ct_rms = 0, ct_snr = 0, ct_off = 0, ct_clip = 0;
+static volatile int ct_phase = 0;   /* 0 acquire/track, 1 gain scan */
 static volatile double g_lvl_rms = 0, g_lvl_clip = 0;    /* fast ADC level, smoothed */
 static volatile double g_burst = 0;                      /* colour burst amplitude, IRE */
 static volatile int g_stats = 1;                         /* nerd stats on screen ('s' toggles) */
@@ -1338,7 +1349,8 @@ static void draw_rx_osd(uint8_t *img, int W, int H, double fps, double lat)
     if (lat > 0) snprintf(g[2], 40, "lag %.0fms", lat * 1e3); else snprintf(g[2], 40, "lag --");
     snprintf(g[0], 40, "SNR %.1fdB", ct_snr);
     snprintf(g[1], 40, "%.1ffps", fps);
-    snprintf(g[3], 40, "amp%d LNA%d VGA%d", cur_amp, cur_lna, cur_vga);
+    if (ct_phase) snprintf(g[3], 40, "GAIN SCAN LNA%d VGA%d", cur_lna, cur_vga);
+    else snprintf(g[3], 40, "AMP %s LNA%d VGA%d", cur_amp ? "ON" : "OFF", cur_lna, cur_vga);
     snprintf(g[4], 40, "rms %.0f clip %.2f%%", g_lvl_rms, g_lvl_clip * 100);
     snprintf(g[5], 40, "off %+.0fkHz", ct_off / 1e3);
     snprintf(g[6], 40, "burst %.0f", g_burst);
@@ -1357,7 +1369,8 @@ static void draw_rx_osd(uint8_t *img, int W, int H, double fps, double lat)
     double gap = ng > 1 ? (double)(W - 2 * margin - tw) / (ng - 1) : 0;
     double x = margin;
     for (int i = 0; i < ng; i++) {
-        draw_text(img, W, H, (int)lround(x), ry + 3, g[i], &FR, 60, 255, 60);
+        if (i == 3 && ct_phase) draw_text(img, W, H, (int)lround(x), ry + 3, g[i], &FR, 255, 220, 40);
+        else draw_text(img, W, H, (int)lround(x), ry + 3, g[i], &FR, 60, 255, 60);
         x += text_w(g[i], &FR) + gap;
     }
 }
@@ -1470,7 +1483,6 @@ static void *writer_thr(void *arg)
 /* Auto-tuner: frequency centring + gain control, live on the HackRF   */
 
 static int g_scanned = 0;
-static volatile int ct_phase = 0;   /* 0 acquire/track, 1 gain scan */
 
 static void ms_sleep(int ms)
 {
@@ -1523,12 +1535,20 @@ static void apply_freq(double f)
 }
 
 /* settle after a change, then measure for ms milliseconds */
+/* the gain scan holds the controller for several seconds: keep the OSD stats live meanwhile */
+static void ct_publish(const est_t *e)
+{
+    ct_rms = e->rms; ct_clip = e->clip; ct_snr = e->snr; ct_off = e->off;
+}
+
 static est_t measure(int ms)
 {
     ms_sleep(250);
     take_est();
     ms_sleep(ms);
-    return take_est();
+    est_t e = take_est();
+    if (ct_phase) ct_publish(&e);
+    return e;
 }
 
 /* gain change (dB) that brings the IQ level to target; clipping makes rms read low, so force a cut */
@@ -1557,7 +1577,7 @@ static est_t try_gain(int L, int V)
     /* three short measurements; the median rides out a fade during the test */
     est_t m[3];
     m[0] = measure(300);
-    for (int k = 1; k < 3; k++) { ms_sleep(300); m[k] = take_est(); }
+    for (int k = 1; k < 3; k++) { ms_sleep(300); m[k] = take_est(); ct_publish(&m[k]); }
     est_t r = m[0];
     double sn[3] = { m[0].snr, m[1].snr, m[2].snr }, rm[3] = { m[0].rms, m[1].rms, m[2].rms };
     qsort(sn, 3, sizeof(double), cmp_double);
@@ -1758,7 +1778,7 @@ static void *ctl_thr(void *arg)
     while (!quit && !g_stop) {
         ms_sleep(1000);
         est_t e = take_est();
-        ct_rms = e.rms; ct_clip = e.clip; ct_snr = e.snr; ct_off = e.off;
+        ct_publish(&e);
         /* "locked" for tuning purposes: plenty of good lines measured over the last second,
            even if sync flickered (a drifting VTX makes it flicker; that's when retuning matters) */
         int locked = e.lvln > 2000;
@@ -1835,7 +1855,7 @@ static int open_hackrf(void)
     ring = malloc(RING);
     if (!ring) return 0;
     hackrf_set_sample_rate(hdev, C.fs);
-    hackrf_set_baseband_filter_bandwidth(hdev, hackrf_compute_baseband_filter_bw((uint32_t)C.fs));
+    hackrf_set_baseband_filter_bandwidth(hdev, hackrf_compute_baseband_filter_bw((uint32_t)(C.bbf > 0 ? C.bbf : C.fs)));
     hackrf_set_amp_enable(hdev, (uint8_t)C.amp);
     cur_amp = C.amp;
     cur_lna = -1; cur_vga = -1;
@@ -2265,6 +2285,8 @@ static void usage(void)
         "  --rec-codec C     auto (GPU H.265, GPU H.264, CPU H.264), hevc, h264, x265, x264\n"
         "  --rec-mode M      clean (camera + Betaflight OSD), stats (with this receiver's channel,\n"
         "                    signal and stats overlays), or both: two files per recording (clean)\n"
+        "  --bb-filter MHZ   HackRF baseband (anti-alias) filter, rounded down to its steps\n"
+        "                    (1.75 .. 28 MHz; default: the sample rate, i.e. 20)\n"
         "  --fs HZ           input sample rate (20e6)\n"
         "  --bw HZ           video low-pass cutoff (4.6e6)\n"
         "  --taps N          video FIR taps, odd, <=127 (49)\n"
@@ -2298,7 +2320,8 @@ int main(int argc, char **argv)
         { "no-auto-freq", 0, 0, 34 }, { "no-auto-gain", 0, 0, 35 }, { "center-ire", 1, 0, 36 },
         { "rms-target", 1, 0, 37 }, { "scan", 0, 0, 38 }, { "bands", 1, 0, 39 }, { "scan-only", 0, 0, 40 },
         { "dump-dir", 1, 0, 41 }, { "rec-dir", 1, 0, 42 }, { "record", 0, 0, 43 },
-        { "rec-codec", 1, 0, 44 }, { "rec-osd", 0, 0, 45 }, { "rec-mode", 1, 0, 46 }, { 0, 0, 0, 0 } };
+        { "rec-codec", 1, 0, 44 }, { "rec-osd", 0, 0, 45 }, { "rec-mode", 1, 0, 46 },
+        { "bb-filter", 1, 0, 48 }, { 0, 0, 0, 0 } };
     int do_scan = 0, scan_only = 0;
     int o;
     while ((o = getopt_long(argc, argv, "h", lo, NULL)) != -1) {
@@ -2341,6 +2364,7 @@ int main(int argc, char **argv)
         case 43: rec_want = 1; break;
         case 44: g_rec_codec = optarg; break;
         case 45: g_rec_mode = REC_STATS; break;
+        case 48: C.bbf = atof(optarg) * 1e6; break;
         case 46:
             if (!strcmp(optarg, "clean") || !strcmp(optarg, "raw")) g_rec_mode = REC_CLEAN;
             else if (!strcmp(optarg, "stats")) g_rec_mode = REC_STATS;

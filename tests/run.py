@@ -280,7 +280,7 @@ def main():
             report("drone-fading.iq", "SKIP", "tests/data/drone-fading.iq missing")
         else:
             check_jitter("line jitter through fades", fad, 0.15, 0.10)
-            check_fields("fields through fades", fad, 70)
+            check_fields("fields through fades", fad, 80)
 
     if group("recording"):
         check_recording("record clean + stats (H.264/5)", synth("bars", 1.0, 30, 6), tmp)
