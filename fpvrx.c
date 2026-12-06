@@ -462,6 +462,24 @@ static double tip_var(double t)
     return s2 / n - m * m;
 }
 
+/* 5-tap smoothed signal: symmetric, so edge timing stays unbiased while noise drops */
+static inline double SM(long i) { return (SA(i - 2) + SA(i - 1) + SA(i) + SA(i + 1) + SA(i + 2)) * 0.2; }
+
+/* sub-sample crossing of thr on the smoothed signal nearest x; dir -1 falling, +1 rising */
+static double refine_cross(double x, double thr, int dir, int span)
+{
+    long c = (long)floor(x);
+    double best = -1, bd = 1e18;
+    for (long i = c - span; i <= c + span; i++) {
+        double a = SM(i - 1), b = SM(i);
+        if (dir < 0 ? (a >= thr && b < thr) : (a < thr && b >= thr)) {
+            double xx = (i - 1) + (a - thr) / (a - b);
+            if (fabs(xx - x) < bd) { bd = fabs(xx - x); best = xx; }
+        }
+    }
+    return best;
+}
+
 static long fseq = 0;
 
 static field_t *acquire_field(int parity)
@@ -500,7 +518,8 @@ static void *sync_thr(void *arg)
     (void)arg;
     long cseq = 0;
     int locked = 0, miss = 0, in_v = 0, last_bf = 0, last_bs = 0, fline = 0;
-    double t = 0, L = Lin, tip = 0, blank = 0, hunt_from = 0;
+    double t = 0, L = Lin, tip = 0, blank = 0, hunt_from = 0, wavg = 4.7e-6 * C.fs;
+    int outl = 0, vfree = 2, fpar = 0;
     const double W = 1.5e-6 * C.fs;
     field_t *cf = acquire_field(0);
     float line[SPL];
@@ -598,13 +617,19 @@ static void *sync_thr(void *arg)
                 in_v = 1; last_bf = bf; last_bs = bs;
             } else {
                 if (in_v) {
-                    /* vsync just ended: this is line 7 of the new field */
-                    int parity = (last_bf && !last_bs) ? 1 : 0;
-                    emit_field(cf, fline);
-                    cf = acquire_field(parity);
-                    fline = 7;
+                    /* vsync just ended: this is line 7 of the new field. Flywheel: a real
+                       vsync arrives ~line 269 of the old count, so ignore early ones (noise)
+                       unless vertical lock has been lost for a couple of fields. */
                     in_v = 0;
-                    st_fields++;
+                    if (fline >= 255 || vfree >= 2) {
+                        int parity = (last_bf && !last_bs) ? 1 : 0;
+                        emit_field(cf, fline);
+                        cf = acquire_field(parity);
+                        fline = 7;
+                        vfree = 0;
+                        fpar = parity;
+                        st_fields++;
+                    }
                 } else if (lb - lt > 0) {
                     tip += 0.05 * (lt - tip);
                     blank += 0.05 * (lb - blank);
@@ -614,10 +639,13 @@ static void *sync_thr(void *arg)
             }
             lm.lines++;
             if (cf && fline < FLINES) memcpy(cf->v[fline], line, sizeof line);
-            if (++fline >= FLINES) {          /* no vsync found: free-run */
-                emit_field(cf, FLINES);
-                cf = acquire_field(0);
-                fline = 0;
+            if (++fline >= 271) {             /* vsync missed: coast at the field rate */
+                emit_field(cf, fline);
+                fpar ^= 1;
+                cf = acquire_field(fpar);
+                fline = 7;
+                vfree++;
+                st_fields++;
             }
 
             /* h-sync tracking: second-order loop on the leading edge */
@@ -625,16 +653,35 @@ static void *sync_thr(void *arg)
             float thr = (float)((tip + blank) / 2);
             double x = find_edge(p, W, thr);
             if (x >= 0) {
-                double err = x - p;
-                L += 0.01 * err;
-                if (L < Lin * 0.99) L = Lin * 0.99;
-                if (L > Lin * 1.01) L = Lin * 1.01;
-                t = p + 0.25 * err;
+                /* timing from both edges of the sync pulse (h-sync only; equalising/broad
+                   pulses have other widths and fall back to the leading edge) */
+                double xl = refine_cross(x, thr, -1, 4);
+                if (xl < 0) xl = x;
+                double meas = xl;
+                double xt = refine_cross(xl + wavg, thr, +1, (int)(0.8e-6 * C.fs));
+                if (xt > 0 && fabs((xt - xl) - wavg) < 0.6e-6 * C.fs) {
+                    meas = xl + ((xt - xl) - wavg) / 2;
+                    wavg += 0.01 * ((xt - xl) - wavg);
+                }
+                double err = meas - p;
+                if (fabs(err) > 4 && ++outl <= 3) {
+                    t = p;                              /* lone outlier (FM click): coast */
+                } else {
+                    if (outl > 3) { t = meas; }         /* persistent: the timing really moved */
+                    else {
+                        L += 0.003 * err;
+                        t = p + 0.15 * err;
+                    }
+                    if (L < Lin * 0.99) L = Lin * 0.99;
+                    if (L > Lin * 1.01) L = Lin * 1.01;
+                    outl = 0;
+                }
                 miss = 0;
             } else {
                 t = p;
                 if (++miss > 40) { locked = 0; hunt_from = t; }
             }
+            if (g_debug > 1) fprintf(stderr, "T %.4f %d\n", t, in_v);
         }
         sy_locked = locked; sy_L = L; sy_tip = tip; sy_blank = blank;
     }
@@ -975,6 +1022,7 @@ static void *writer_thr(void *arg)
 
 static double cur_freq;
 static int cur_lna, cur_vga, g_scanned = 0;
+static int cmp_double(const void *a, const void *b);
 static volatile double ct_rms = 0, ct_snr = 0, ct_off = 0, ct_clip = 0;
 static volatile int ct_phase = 0;   /* 0 acquire/track, 1 gain scan */
 
@@ -1060,7 +1108,22 @@ static est_t try_gain(int L, int V)
         if (e.rms <= 0 || level_ok(&e)) break;
         apply_gain(cur_lna, cur_vga + 2 * (int)lround(level_error_db(&e) / 2));
     }
-    return measure(600);
+    /* three short measurements; the median rides out a fade during the test */
+    est_t m[3];
+    m[0] = measure(300);
+    for (int k = 1; k < 3; k++) { ms_sleep(300); m[k] = take_est(); }
+    est_t r = m[0];
+    double sn[3] = { m[0].snr, m[1].snr, m[2].snr }, rm[3] = { m[0].rms, m[1].rms, m[2].rms };
+    qsort(sn, 3, sizeof(double), cmp_double);
+    qsort(rm, 3, sizeof(double), cmp_double);
+    r.snr = sn[1];
+    r.rms = rm[1];
+    for (int k = 1; k < 3; k++) {
+        if (m[k].clip > r.clip) r.clip = m[k].clip;
+        if (m[k].lvln < r.lvln) r.lvln = m[k].lvln;
+    }
+    r.lvln *= 2;   /* comparable to a 600 ms window */
+    return r;
 }
 
 /* compare LNA settings at the same IQ level; keep the best video SNR. Stops once SNR falls well off. */
@@ -1087,13 +1150,23 @@ static void gain_scan(void)
     if (!C.quiet) fprintf(stderr, "fpvrx: gain scan  chose LNA %d VGA %d (SNR %.1f dB)\n", bl, bv, best_snr);
 }
 
+/* FM ignores amplitude: the gain only has to keep clear of clipping and of the ADC floor.
+   Cut quickly on clipping; raise slowly, only after a sustained low level (not a fade). */
 static void agc_step(const est_t *e)
 {
-    if (e->rms <= 0 || level_ok(e)) return;
-    double d = level_error_db(e);
-    if (fabs(d) < 4 && e->clip <= 2e-4) return;
-    d = fmax(-20, fmin(12, d));
-    int l = cur_lna, v = cur_vga + 2 * (int)lround(d / 2);
+    static int low = 0;
+    if (e->rms <= 0) return;
+    int d = 0;
+    if (e->clip > 1e-2) d = -8;
+    else if (e->clip > 1e-3 || e->rms > 90) d = -4;
+    else if (e->rms < 10) {
+        if (++low >= (g_scanned ? 3 : 2)) { d = g_scanned ? 2 : 6; low = 0; }
+    } else {
+        low = 0;
+    }
+    if (!d) return;
+    if (d < 0) low = 0;
+    int l = cur_lna, v = cur_vga + d;
     /* before the gain scan, keep the LNA as high as the level allows (best noise figure);
        after it, respect the scan's LNA and only move it when the VGA runs out of range */
     int vmax = g_scanned ? 62 : 40;
@@ -1108,27 +1181,38 @@ static void agc_step(const est_t *e)
 static void *ctl_thr(void *arg)
 {
     (void)arg;
-    int scanned = !C.auto_gain, unlocked_s = 0;
+    int scanned = !C.auto_gain, unlocked_s = 0, offn = 0;
+    double offh[3] = { 0, 0, 0 };
     ms_sleep(500);
     take_est();
     while (!quit && !g_stop) {
         ms_sleep(1000);
         est_t e = take_est();
         ct_rms = e.rms; ct_clip = e.clip; ct_snr = e.snr; ct_off = e.off;
-        int locked = sy_locked && e.lvln > 2000;
+        /* "locked" for tuning purposes: plenty of good lines measured over the last second,
+           even if sync flickered (a drifting VTX makes it flicker; that's when retuning matters) */
+        int locked = e.lvln > 2000;
 
         if (C.auto_gain) agc_step(&e);
 
         if (C.auto_freq) {
             if (locked) {
                 unlocked_s = 0;
-                if (fabs(e.off) > C.deadband) {
-                    double step = 0.8 * e.off;
+                /* retune only on clean measurements (clipping and noise corrupt the estimate),
+                   and only when three in a row agree; drift is slow, so the delay costs nothing */
+                if (e.clip < 1e-3 && e.snr > 12) offh[offn++ % 3] = e.off;
+                else offn = 0;
+                double m3[3] = { offh[0], offh[1], offh[2] };
+                qsort(m3, 3, sizeof(double), cmp_double);
+                int agree = offn >= 3 && ((m3[0] > 0) == (m3[2] > 0));
+                if (agree && fabs(m3[1]) > C.deadband) {
+                    offn = 0;
+                    double step = 0.8 * m3[1];
                     if (step > 1.5e6) step = 1.5e6;
                     if (step < -1.5e6) step = -1.5e6;
                     if (!C.quiet)
-                        fprintf(stderr, "fpvrx: tune  %.3f -> %.3f MHz  (centre offset %+.0f kHz)\n",
-                                cur_freq / 1e6, (cur_freq + step) / 1e6, e.off / 1e3);
+                        fprintf(stderr, "fpvrx: tune  %.3f -> %.3f MHz  (centre offset %+.0f kHz, median of 3)\n",
+                                cur_freq / 1e6, (cur_freq + step) / 1e6, m3[1] / 1e3);
                     apply_freq(cur_freq + step);
                     ms_sleep(200);
                     take_est();
@@ -1149,7 +1233,8 @@ static void *ctl_thr(void *arg)
             }
         }
 
-        if (!scanned && locked && level_ok(&e) && (!C.auto_freq || fabs(e.off) < 2 * C.deadband)) {
+        if (!scanned && locked && e.clip < 1e-3 && e.rms > 15 && e.rms < 80 &&
+            (!C.auto_freq || fabs(e.off) < 2 * C.deadband)) {
             ct_phase = 1;
             gain_scan();
             scanned = 1;
@@ -1659,7 +1744,7 @@ int main(int argc, char **argv)
     if (C.vstart + C.vlines > FLINES) C.vlines = FLINES - C.vstart;
     if (C.snap && C.snap_frame < 0) C.snap_frame = 60;
 
-    g_debug = getenv("FPVRX_DEBUG") != NULL;
+    g_debug = getenv("FPVRX_DEBUG") ? atoi(getenv("FPVRX_DEBUG")) : 0;
     signal(SIGPIPE, SIG_IGN);
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
