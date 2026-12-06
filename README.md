@@ -121,7 +121,9 @@ HackRF ─USB─> ring buffer ─> reader ─> 4 demod workers ─> sync ─> 2 
           controller (1 Hz): frequency centring, gain scan    AGC (10 Hz): gain from the ADC level
 ```
 
-1. **Demod** (per 262,144-sample block, in parallel):
+The receiver itself adds about 10 ms of delay (the `lag` stat): samples are processed a USB transfer (6.55 ms) at a time, and each field's colour decoding and deinterlacing are split across 4 extra threads (`--field-threads`). `FPVRX_TIMING=1` shows where it goes.
+
+1. **Demod** (per 131,072-sample block, one USB transfer from the HackRF, in parallel):
    - DC removal;
    - FM discriminator (fast `atan2` of consecutive samples);
    - 49-tap 4.6 MHz video low-pass filter.
@@ -186,6 +188,7 @@ Debug environment variables:
 | `FPVRX_DEBUG=1` | prints each field's line count and parity |
 | `FPVRX_DEBUG=2` | also prints every line's sync time |
 | `FPVRX_OSD=1` | draws the on-screen display when decoding files |
+| `FPVRX_TIMING=1` | every 5 s, prints where each frame's lag goes, stage by stage (live, or with `--replay`, which decodes a capture in real time) |
 
 ## Files
 
