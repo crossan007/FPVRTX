@@ -16,9 +16,9 @@
 #      DUMPS (where raw-IQ snapshots go, ./dumps; ~84 MB each)
 #      REC=1  record from the start (or press r in this terminal to start/stop)
 #      RECS (where recordings go, ./recordings)   REC_CODEC auto|hevc|h264|x265|x264
-#      REC_MODE clean (camera + Betaflight OSD) | stats (with the receiver overlays) | both
+#      REC_MODE both (default: a clean and a stats file) | clean (camera + Betaflight OSD) | stats (with the receiver overlays)
 #
-# keys in this terminal: r record on/off, s stats on/off, d save raw IQ, q quit
+# keys in this terminal: r record on/off, s stats on/off, b baseband filter 15/20 MHz (A/B), d save raw IQ, q quit
 set -euo pipefail
 
 ARG=${1:-scan}
@@ -34,7 +34,7 @@ DIR=$(cd "$(dirname "$0")" && pwd)
 FPVRX="$DIR/fpvrx"
 DUMPS=${DUMPS:-$DIR/dumps}   # raw-IQ snapshots: press Enter in this terminal, or automatic on a quality drop
 RECS=${RECS:-$DIR/recordings}
-RECOPT=(--rec-dir "$RECS" --rec-codec "${REC_CODEC:-auto}" --rec-mode "${REC_MODE:-clean}")
+RECOPT=(--rec-dir "$RECS" --rec-codec "${REC_CODEC:-auto}" --rec-mode "${REC_MODE:-both}")
 [[ "${REC:-0}" == 1 ]] && RECOPT+=(--record)
 [[ -n "${BBF:-}" ]] && RECOPT+=(--bb-filter "$BBF")
 [[ -x "$FPVRX" ]] || { echo "build first: make" >&2; exit 1; }

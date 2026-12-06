@@ -23,6 +23,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -101,6 +102,39 @@ static double mono_now(void)
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return t.tv_sec + t.tv_nsec * 1e-9;
+}
+
+static double wall_now(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_REALTIME, &t);
+    return t.tv_sec + t.tv_nsec * 1e-9;
+}
+
+/* wall-clock time of day, local, to the hundredth: "22:41:05.37" */
+static void fmt_clock(double wall, char *out, size_t n)
+{
+    time_t sec = (time_t)floor(wall);
+    int cs = (int)((wall - (double)sec) * 100);
+    if (cs > 99) cs = 99;
+    struct tm tm;
+    localtime_r(&sec, &tm);
+    snprintf(out, n, "%02d:%02d:%02d.%02d", tm.tm_hour, tm.tm_min, tm.tm_sec, cs);
+}
+
+/* log line to stderr: "22:41:05.37 fpvrx: ...". Formatted in one piece so threads don't
+   interleave; the caller supplies the newline (the scan builds some lines in parts). */
+__attribute__((format(printf, 1, 2)))
+static void logmsg(const char *fmt, ...)
+{
+    char buf[2048], ts[24];
+    fmt_clock(wall_now(), ts, sizeof ts);
+    int k = snprintf(buf, sizeof buf, "%s fpvrx: ", ts);
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf + k, sizeof buf - k, fmt, ap);
+    va_end(ap);
+    fputs(buf, stderr);
 }
 
 enum { S_FREE, S_FILLED, S_BUSY, S_DONE, S_DECODING, S_DECODED };
@@ -469,7 +503,7 @@ static void detect_polarity(long from, long to)
     double s2 = sync_score(from, to, (-p99 - p50) / 2);
     if (fmax(s1, s2) < 0.3) { pol = 0; return; }   /* no video yet: decide later */
     pol = (s1 >= s2) ? 1.f : -1.f;
-    if (!C.quiet) fprintf(stderr, "fpvrx: polarity score +1: %.2f  -1: %.2f -> %+d\n", s1, s2, (int)pol);
+    if (!C.quiet) logmsg("polarity score +1: %.2f  -1: %.2f -> %+d\n", s1, s2, (int)pol);
 }
 
 /* hunt for h-sync lock in [from, to); returns sub-sample edge position or -1 */
@@ -913,7 +947,7 @@ static void write_ppm(const char *path, const uint8_t *img, int w, int h)
     fprintf(fp, "P6\n%d %d\n255\n", w, h);
     fwrite(img, 1, (size_t)w * h * 3, fp);
     fclose(fp);
-    if (!C.quiet) fprintf(stderr, "fpvrx: wrote %s\n", path);
+    if (!C.quiet) logmsg("wrote %s\n", path);
 }
 
 /* ---------- on-screen display ---------- */
@@ -1011,6 +1045,8 @@ static void chan_label(double hz, char *out, size_t n);  /* defined with the ban
 static int cur_lna, cur_vga, cur_amp;
 static volatile double ct_rms = 0, ct_snr = 0, ct_off = 0, ct_clip = 0;
 static volatile int ct_phase = 0;   /* 0 acquire/track, 1 gain scan */
+static volatile double cur_bbf = 0;                      /* HackRF baseband filter, Hz (as set) */
+static volatile int bbf_gen = 0;                         /* bumped by each 'b' toggle */
 static volatile double g_lvl_rms = 0, g_lvl_clip = 0;    /* fast ADC level, smoothed */
 static volatile double g_burst = 0;                      /* colour burst amplitude, IRE */
 static volatile int g_stats = 1;                         /* nerd stats on screen ('s' toggles) */
@@ -1053,7 +1089,7 @@ static void draw_bars(uint8_t *img, int W, int H, int x, int y, int h, int n)
 #define RECQ 32
 enum { REC_CLEAN = 1, REC_STATS = 2 };
 static const char *g_rec_dir = NULL, *g_rec_codec = "auto";
-static int g_rec_mode = REC_CLEAN;
+static int g_rec_mode = REC_CLEAN | REC_STATS;
 static volatile int rec_want = 0, rec_exit = 0;
 static volatile double rec_t0 = 0;
 static char rec_base[1024];                 /* current recording's path, without suffix */
@@ -1133,7 +1169,7 @@ static const char *rec_pick_encoder(const char **args)
     else if (!strcmp(g_rec_codec, "x264")) l = x264_l;
     for (; *l; l++) {
         if (!enc_works(*l)) {
-            if (!C.quiet) fprintf(stderr, "fpvrx: rec  encoder %s unavailable\n", *l);
+            if (!C.quiet) logmsg("rec  encoder %s unavailable\n", *l);
             continue;
         }
         if (!strcmp(*l, "hevc_nvenc")) *args = "-c:v hevc_nvenc -preset p5 -tune hq -rc vbr -cq 24 -b:v 0 -tag:v hvc1";
@@ -1187,9 +1223,9 @@ static void *rec_thr(void *arg)
             pthread_mutex_lock(&pickmx);
             if (!picked) { enc = rec_pick_encoder(&eargs); picked = 1; }
             pthread_mutex_unlock(&pickmx);
-            if (!enc) { fprintf(stderr, "fpvrx: rec  no working H.265/H.264 encoder found; not recording\n"); rec_set(0); continue; }
+            if (!enc) { logmsg("rec  no working H.265/H.264 encoder found; not recording\n"); rec_set(0); continue; }
             if (mkdir(g_rec_dir, 0755) && errno != EEXIST)
-                fprintf(stderr, "fpvrx: rec  can't create %s: %s\n", g_rec_dir, strerror(errno));
+                logmsg("rec  can't create %s: %s\n", g_rec_dir, strerror(errno));
             char q[1200], cmd[2600];
             shq(q, sizeof q, path);
             /* NTSC colourimetry (BT.601 / SMPTE 170M), 4:3 display aspect, fragmented MP4 so a
@@ -1202,7 +1238,7 @@ static void *rec_thr(void *arg)
                      "%s -movflags +frag_keyframe+empty_moov+default_base_moof -y %s",
                      W, H, 4 * H, 3 * W, eargs, q);
             int pfd[2];
-            if (pipe(pfd)) { fprintf(stderr, "fpvrx: rec  pipe: %s\n", strerror(errno)); rec_set(0); continue; }
+            if (pipe(pfd)) { logmsg("rec  pipe: %s\n", strerror(errno)); rec_set(0); continue; }
             pid = fork();
             if (pid == 0) {
                 setpgid(0, 0);                 /* own process group: Ctrl-C must not cut the file short */
@@ -1212,14 +1248,14 @@ static void *rec_thr(void *arg)
                 _exit(127);
             }
             close(pfd[0]);
-            if (pid < 0) { close(pfd[1]); fprintf(stderr, "fpvrx: rec  fork: %s\n", strerror(errno)); rec_set(0); continue; }
+            if (pid < 0) { close(pfd[1]); logmsg("rec  fork: %s\n", strerror(errno)); rec_set(0); continue; }
             fd = pfd[1];
             nframes = 0;
             pthread_mutex_lock(&recmx);
             r->head = r->tail = 0; r->drop = 0;
             r->running = 1;
             pthread_mutex_unlock(&recmx);
-            fprintf(stderr, "fpvrx: rec  %s -> %s (%s)\n", r->name, path, enc);
+            logmsg("rec  %s -> %s (%s)\n", r->name, path, enc);
             continue;
         }
 
@@ -1237,7 +1273,7 @@ static void *rec_thr(void *arg)
             pthread_mutex_unlock(&recmx);
             if (ok) nframes++;
             else if (r->running) {
-                fprintf(stderr, "fpvrx: rec  %s encoder stopped unexpectedly; recording ended\n", r->name);
+                logmsg("rec  %s encoder stopped unexpectedly; recording ended\n", r->name);
                 rec_set(0);
                 break;
             }
@@ -1262,9 +1298,9 @@ static void *rec_thr(void *arg)
             pid = -1;
             if (nframes == 0) {
                 unlink(path);                           /* no video came in: don't leave an empty file */
-                fprintf(stderr, "fpvrx: rec  %s stopped: no video was received, nothing saved\n", r->name);
+                logmsg("rec  %s stopped: no video was received, nothing saved\n", r->name);
             } else
-                fprintf(stderr, "fpvrx: rec  %s saved %s  (%ld frames, %.1f s%s)\n", r->name, path, nframes,
+                logmsg("rec  %s saved %s  (%ld frames, %.1f s%s)\n", r->name, path, nframes,
                         nframes * 1001.0 / 60000, r->drop ? ", some frames dropped: encoder too slow" : "");
         }
         if (rec_exit && !r->running) break;
@@ -1293,7 +1329,7 @@ static void rec_init(void)
         recs_t *r = &RS[s];
         int ok = 1;
         for (int i = 0; i < RECQ && ok; i++) ok = (r->q[i] = malloc(rec_fsz)) != NULL;
-        if (!ok) { fprintf(stderr, "fpvrx: rec  out of memory\n"); continue; }
+        if (!ok) { logmsg("rec  out of memory\n"); continue; }
         r->done = 0;
         pthread_t t;
         pthread_create(&t, NULL, rec_thr, r);
@@ -1330,8 +1366,16 @@ static void draw_rec_ind(uint8_t *img, int W, int H)
 }
 
 /* top-left: channel + signal bars + level.  Bottom: one full-width row of receiver stats. */
-static void draw_rx_osd(uint8_t *img, int W, int H, double fps, double lat)
+/* wall: the PC's clock when the frame's last line arrived over USB */
+static void draw_rx_osd(uint8_t *img, int W, int H, double fps, double lat, double wall)
 {
+    {   /* top right: time of day, to the hundredth */
+        char ts[24];
+        fmt_clock(wall, ts, sizeof ts);
+        int tw = text_w(ts, &FS), x = W - 6 - tw - 16;
+        fill_rect(img, W, H, x, 6, tw + 16, FS.h + 10, 0, 0, 0, 150);
+        draw_text(img, W, H, x + 8, 11, ts, &FS, 255, 255, 255);
+    }
     char lab[96], lvl[32];
     chan_label(cur_freq, lab, sizeof lab);
     double dbm = rssi_dbm();
@@ -1349,15 +1393,18 @@ static void draw_rx_osd(uint8_t *img, int W, int H, double fps, double lat)
     if (lat > 0) snprintf(g[2], 40, "lag %.0fms", lat * 1e3); else snprintf(g[2], 40, "lag --");
     snprintf(g[0], 40, "SNR %.1fdB", ct_snr);
     snprintf(g[1], 40, "%.1ffps", fps);
-    if (ct_phase) snprintf(g[3], 40, "GAIN SCAN LNA%d VGA%d", cur_lna, cur_vga);
-    else snprintf(g[3], 40, "AMP %s LNA%d VGA%d", cur_amp ? "ON" : "OFF", cur_lna, cur_vga);
+    char bb[12] = "";
+    if (cur_bbf > 0 && (C.bbf > 0 || bbf_gen)) snprintf(bb, sizeof bb, " BB%.0f", cur_bbf / 1e6);
+    if (ct_phase) snprintf(g[3], 40, "GAIN SCAN LNA%d VGA%d%s", cur_lna, cur_vga, bb);
+    else snprintf(g[3], 40, "AMP %s LNA%d VGA%d%s", cur_amp ? "ON" : "OFF", cur_lna, cur_vga, bb);
     snprintf(g[4], 40, "rms %.0f clip %.2f%%", g_lvl_rms, g_lvl_clip * 100);
     snprintf(g[5], 40, "off %+.0fkHz", ct_off / 1e3);
-    snprintf(g[6], 40, "burst %.0f", g_burst);
-    snprintf(g[7], 40, "ovf %ld", (long)st_ovf);
+    /* ovf should stay 0: show it only when it isn't, ahead of burst */
+    int ng = NG, tw;
+    if (st_ovf > 0) { snprintf(g[6], 40, "ovf %ld", (long)st_ovf); snprintf(g[7], 40, "burst %.0f", g_burst); }
+    else { snprintf(g[6], 40, "burst %.0f", g_burst); ng = NG - 1; }
     /* spread the groups evenly across the row; drop from the end if they can't fit */
     const int margin = 8, mingap = FR.w;
-    int ng = NG, tw;
     for (;;) {
         tw = 0;
         for (int i = 0; i < ng; i++) tw += text_w(g[i], &FR);
@@ -1449,7 +1496,8 @@ static void *writer_thr(void *arg)
         next++;
 
         rec_push(&RS[0], frame, !hdev);               /* clean: the camera picture + Betaflight OSD */
-        if (hdev || getenv("FPVRX_OSD")) draw_rx_osd(frame, W, H, fps, lat);   /* FPVRX_OSD: layout check on files */
+        if (hdev || getenv("FPVRX_OSD"))
+            draw_rx_osd(frame, W, H, fps, lat, ftarr > 0 ? ftarr + (wall_now() - mono_now()) : wall_now());   /* FPVRX_OSD: layout check on files */
         rec_push(&RS[1], frame, !hdev);               /* stats: with the receiver overlays */
         if (hdev || getenv("FPVRX_OSD")) draw_rec_ind(frame, W, H);
 
@@ -1490,7 +1538,7 @@ static void ms_sleep(int ms)
     while (nanosleep(&ts, &ts) && errno == EINTR) {}
 }
 
-typedef struct { double rms, clip, snr, off, mean_off; long lines, lvln; } est_t;
+typedef struct { double rms, clip, snr, off, mean_off; long lines, lvln; int steady; } est_t;
 
 static est_t take_est(void)
 {
@@ -1528,19 +1576,26 @@ static void apply_gain(int lna, int vga)
     if (vga != cur_vga) { hackrf_set_vga_gain(hdev, (uint32_t)vga); cur_vga = vga; }
 }
 
+static void apply_bbf(double hz)
+{
+    uint32_t bw = hackrf_compute_baseband_filter_bw((uint32_t)hz);
+    hackrf_set_baseband_filter_bandwidth(hdev, bw);
+    cur_bbf = bw;
+}
+
 static void apply_freq(double f)
 {
     hackrf_set_freq(hdev, (uint64_t)llround(f));
     cur_freq = f;
 }
 
-/* settle after a change, then measure for ms milliseconds */
 /* the gain scan holds the controller for several seconds: keep the OSD stats live meanwhile */
 static void ct_publish(const est_t *e)
 {
     ct_rms = e->rms; ct_clip = e->clip; ct_snr = e->snr; ct_off = e->off;
 }
 
+/* settle after a change, then measure for ms milliseconds */
 static est_t measure(int ms)
 {
     ms_sleep(250);
@@ -1589,11 +1644,16 @@ static est_t try_gain(int L, int V)
         if (m[k].lvln < r.lvln) r.lvln = m[k].lvln;
     }
     r.lvln *= 2;   /* comparable to a 600 ms window */
+    /* A fade during the test makes the comparison meaningless: the SNR then tracks the signal,
+       not the gain setting. Call the result steady only if the level held within 6 dB across the
+       three measurements and the VGA trim got it within 6 dB of the target. */
+    r.steady = rm[0] > 0 && rm[2] < 2 * rm[0] && rm[1] > 0.5 * C.rms_target && rm[1] < 2 * C.rms_target;
     return r;
 }
 
-/* compare LNA settings at the same IQ level; keep the best video SNR. Stops once SNR falls well off. */
-static void gain_scan(void)
+/* compare LNA settings at the same IQ level; keep the best video SNR. Stops once SNR falls well off.
+   Returns 0, with the gains put back, if the signal faded during the scan (try again later). */
+static int gain_scan(void)
 {
     static const int lnas[] = { 40, 32, 24, 16 };
     int bl = cur_lna, bv = cur_vga, l0 = cur_lna, v0 = cur_vga;
@@ -1607,13 +1667,19 @@ static void gain_scan(void)
         if (e.clip > 2e-4) score -= 20;
         if (e.lvln < 3000) score -= 50;
         if (!C.quiet)
-            fprintf(stderr, "fpvrx: gain scan  LNA %2d VGA %2d  ->  rms %4.0f  clip %.1e  SNR %5.1f dB\n",
-                    cur_lna, cur_vga, e.rms, e.clip, e.snr);
+            logmsg("gain scan  LNA %2d VGA %2d  ->  rms %4.0f  clip %.1e  SNR %5.1f dB%s\n",
+                    cur_lna, cur_vga, e.rms, e.clip, e.snr, e.steady ? "" : "  (level unsteady)");
+        if (!e.steady) {
+            apply_gain(l0, v0);
+            if (!C.quiet) logmsg("gain scan  signal fading; keeping LNA %d VGA %d, will retry\n", l0, v0);
+            return 0;
+        }
         if (score > best) { best = score; best_snr = e.snr; bl = cur_lna; bv = cur_vga; }
         if (e.snr < best_snr - 6) break;
     }
     apply_gain(bl, bv);
-    if (!C.quiet) fprintf(stderr, "fpvrx: gain scan  chose LNA %d VGA %d (SNR %.1f dB)\n", bl, bv, best_snr);
+    if (!C.quiet) logmsg("gain scan  chose LNA %d VGA %d (SNR %.1f dB)\n", bl, bv, best_snr);
+    return 1;
 }
 
 /* Fast AGC, 10 Hz, on the ADC-side level meter. FM ignores amplitude, so the gain only has to
@@ -1691,7 +1757,7 @@ static void *agc_thr(void *arg)
             if (a != cur_amp) { hackrf_set_amp_enable(hdev, (uint8_t)a); cur_amp = a; }
             apply_gain(l, v);
             if (!C.quiet && (ol != cur_lna || ov != cur_vga || oa != cur_amp))
-                fprintf(stderr, "fpvrx: agc  rms %.0f clip %.1e -> amp %d LNA %d VGA %d (%+d dB)\n",
+                logmsg("agc  rms %.0f clip %.1e -> amp %d LNA %d VGA %d (%+d dB)\n",
                         rms, clip, cur_amp, cur_lna, cur_vga,
                         (cur_lna + cur_vga + 14 * cur_amp) - (ol + ov + 14 * oa));
         }
@@ -1704,9 +1770,10 @@ static void *agc_thr(void *arg)
     return NULL;
 }
 
-/* raw IQ dumps: Enter in the terminal, or automatically when the picture quality collapses */
+/* raw IQ dumps: Enter in the terminal, or automatically when the signal gets weak or sync fails at good SNR */
 static const char *g_dump_dir = NULL;
-static volatile int dump_req = 0;     /* 1 manual, 2 automatic */
+static volatile int dump_req = 0;     /* 1 manual, 2 auto: weak signal, 3 auto: sync lost at good SNR */
+static volatile double ct_fps = 0;    /* fields/s over the controller's last second */
 
 static void *dump_thr(void *arg)
 {
@@ -1719,8 +1786,9 @@ static void *dump_thr(void *arg)
         char path[1024], ts[32];
         time_t now = time(NULL);
         strftime(ts, sizeof ts, "%Y%m%d-%H%M%S", localtime(&now));
+        static const char *const tag[] = { "", "manual", "weak", "synclost" };
         snprintf(path, sizeof path, "%s/fpvrx-%s-%.1fMHz-%s.iq", g_dump_dir, ts, cur_freq / 1e6,
-                 why == 1 ? "manual" : "auto");
+                 tag[why >= 1 && why <= 3 ? why : 1]);
         pthread_mutex_lock(&dmx);
         dumping = 1;
         long end = dpos, nb = end < DUMPN ? end : DUMPN;
@@ -1735,9 +1803,22 @@ static void *dump_thr(void *arg)
         pthread_mutex_lock(&dmx);
         dumping = 0;
         pthread_mutex_unlock(&dmx);
-        if (!fp || ok != nb) fprintf(stderr, "fpvrx: dump  FAILED writing %s: %s\n", path, strerror(errno));
-        else fprintf(stderr, "fpvrx: dump  saved %.1f s of raw IQ to %s  (LNA %d VGA %d rms %.0f SNR %.1f dB)\n",
+        if (!fp || ok != nb) logmsg("dump  FAILED writing %s: %s\n", path, strerror(errno));
+        else {
+            /* receiver state alongside, for offline analysis without the console log */
+            char tp[1100];
+            snprintf(tp, sizeof tp, "%.*s.txt", (int)(strlen(path) - 3), path);
+            FILE *tf = fopen(tp, "w");
+            if (tf) {
+                fprintf(tf, "time %s\nreason %s\nfreq_hz %.0f\nfs %.0f\namp %d\nlna %d\nvga %d\nbb_filter_hz %.0f\n"
+                            "rms %.1f\nclip %.2e\nsnr_db %.1f\noffset_hz %.0f\nfields_per_s %.1f\nlocked %d\n",
+                        ts, tag[why >= 1 && why <= 3 ? why : 1], cur_freq, C.fs, cur_amp, cur_lna, cur_vga, cur_bbf,
+                        ct_rms, ct_clip, ct_snr, ct_off, ct_fps, sy_locked);
+                fclose(tf);
+            }
+            logmsg("dump  saved %.1f s of raw IQ to %s  (LNA %d VGA %d rms %.0f SNR %.1f dB)\n",
                      nb * (double)BLK / C.fs, path, cur_lna, cur_vga, ct_rms, ct_snr);
+        }
     }
     return NULL;
 }
@@ -1760,6 +1841,12 @@ static void *key_thr(void *arg)
     while (!g_stop && read(0, &c, 1) == 1) {
         if (c == 'd' || c == 'D' || c == '\n' || c == '\r') { if (dbuf) dump_req = 1; }
         else if (c == 's' || c == 'S') g_stats = !g_stats;
+        else if ((c == 'b' || c == 'B') && hdev) {
+            /* A/B the baseband filter; ctl_thr keeps the average SNR of each setting */
+            apply_bbf(cur_bbf > 17.5e6 ? 15e6 : 20e6);
+            bbf_gen++;
+            if (!C.quiet) logmsg("baseband filter -> %.0f MHz\n", cur_bbf / 1e6);
+        }
         else if (c == 'q' || c == 'Q') g_stop = 1;
         else if ((c == 'r' || c == 'R') && g_rec_dir) {
             rec_set(!rec_want);
@@ -1771,7 +1858,7 @@ static void *key_thr(void *arg)
 static void *ctl_thr(void *arg)
 {
     (void)arg;
-    int scanned = !C.auto_gain, unlocked_s = 0, offn = 0;
+    int scanned = !C.auto_gain, unlocked_s = 0, offn = 0, scan_tries = 0, scan_wait = 0;
     double offh[3] = { 0, 0, 0 };
     ms_sleep(500);
     take_est();
@@ -1779,6 +1866,27 @@ static void *ctl_thr(void *arg)
         ms_sleep(1000);
         est_t e = take_est();
         ct_publish(&e);
+        {
+            static long pf = -1; static double pt = 0;
+            double t = mono_now(); long f = st_fields;
+            if (pf >= 0 && t > pt) ct_fps = (f - pf) / (t - pt);
+            pf = f; pt = t;
+        }
+        /* baseband filter A/B ('b'): average SNR per setting while locked. The reading that
+           straddles a toggle is dropped. */
+        {
+            static int gen = 0, used = 0;
+            static double sum[2], n[2];
+            int k = cur_bbf > 17.5e6;
+            if (bbf_gen != gen) {
+                gen = bbf_gen; used = 1;
+                if (!C.quiet && n[0] + n[1] > 0)
+                    logmsg("filter A/B  15 MHz: SNR %4.1f dB over %2.0f s   20 MHz: SNR %4.1f dB over %2.0f s\n",
+                            n[0] ? sum[0] / n[0] : 0, n[0], n[1] ? sum[1] / n[1] : 0, n[1]);
+            } else if (used && e.lvln > 2000 && e.snr > 0 && e.clip < 1e-3) {
+                sum[k] += e.snr; n[k]++;
+            }
+        }
         /* "locked" for tuning purposes: plenty of good lines measured over the last second,
            even if sync flickered (a drifting VTX makes it flicker; that's when retuning matters) */
         int locked = e.lvln > 2000;
@@ -1787,10 +1895,24 @@ static void *ctl_thr(void *arg)
         if (dbuf) {
             static int armed = 0, nauto = 0;
             if (locked && e.snr > 18) armed = 1;
-            else if (armed && nauto < 3 && e.rms > 0 && e.snr < 12) {
+            /* a degraded picture, not a vanished one (VTX off, out of range): sync must still be found */
+            else if (armed && nauto < 3 && e.rms > 0 && e.snr > 0 && e.snr < 12 && e.lvln > 1000) {
                 armed = 0; nauto++;
                 dump_req = 2;
-                if (!C.quiet) fprintf(stderr, "fpvrx: quality drop (SNR %.1f dB) -> saving raw IQ\n", e.snr);
+                if (!C.quiet) logmsg("quality drop (SNR %.1f dB) -> saving raw IQ\n", e.snr);
+            }
+            /* sync trouble although the signal is good (multipath? clipping?): noise doesn't explain
+               it, so keep the raw signal. Twice per run at most, 30 s apart. */
+            static int nsync = 0, cool = 5, bad = 0;   /* cool: ignore the first seconds after start */
+            if (cool > 0) cool--;
+            int trouble = e.snr > 18 && e.lvln > 2000 && (!sy_locked || ct_fps < 50);
+            bad = trouble ? bad + 1 : 0;                /* two seconds in a row: not a retune glitch */
+            if (bad >= 2 && !cool && nsync < 2 && dump_req == 0) {
+                nsync++; cool = 30; bad = 0;
+                dump_req = 3;
+                if (!C.quiet)
+                    logmsg("sync trouble at good signal (%s, %.0f fields/s, SNR %.1f dB, rms %.0f, clip %.1e) -> saving raw IQ\n",
+                            sy_locked ? "locked" : "hunting", ct_fps, e.snr, e.rms, e.clip);
             }
         }
 
@@ -1810,7 +1932,7 @@ static void *ctl_thr(void *arg)
                     if (step > 1.5e6) step = 1.5e6;
                     if (step < -1.5e6) step = -1.5e6;
                     if (!C.quiet)
-                        fprintf(stderr, "fpvrx: tune  %.3f -> %.3f MHz  (centre offset %+.0f kHz, median of 3)\n",
+                        logmsg("tune  %.3f -> %.3f MHz  (centre offset %+.0f kHz, median of 3)\n",
                                 cur_freq / 1e6, (cur_freq + step) / 1e6, m3[1] / 1e3);
                     apply_freq(cur_freq + step);
                     ms_sleep(200);
@@ -1823,7 +1945,7 @@ static void *ctl_thr(void *arg)
                 if (step > 3e6) step = 3e6;
                 if (step < -3e6) step = -3e6;
                 if (!C.quiet)
-                    fprintf(stderr, "fpvrx: acquire  %.3f -> %.3f MHz  (mean offset %+.0f kHz)\n",
+                    logmsg("acquire  %.3f -> %.3f MHz  (mean offset %+.0f kHz)\n",
                             cur_freq / 1e6, (cur_freq + step) / 1e6, e.mean_off / 1e3);
                 apply_freq(cur_freq + step);
                 ms_sleep(200);
@@ -1832,15 +1954,17 @@ static void *ctl_thr(void *arg)
             }
         }
 
-        if (!scanned && locked && e.clip < 1e-3 && e.rms > 15 && e.rms < 80 &&
+        if (scan_wait > 0) scan_wait--;
+        if (!scanned && !scan_wait && locked && e.clip < 1e-3 && e.rms > 15 && e.rms < 80 &&
             (!C.auto_freq || fabs(e.off) < 2 * C.deadband)) {
             pthread_mutex_lock(&gmx);
             ct_phase = 1;
             pthread_mutex_unlock(&gmx);
-            gain_scan();
-            scanned = 1;
-            g_scanned = 1;
+            int ok = gain_scan();
             ct_phase = 0;
+            /* faded: wait for a steady spell and retry; give up after a few tries (the AGC alone is fine) */
+            if (ok || ++scan_tries >= 4) { scanned = 1; g_scanned = 1; }
+            else scan_wait = 10;
         }
     }
     return NULL;
@@ -1849,22 +1973,22 @@ static void *ctl_thr(void *arg)
 static int open_hackrf(void)
 {
     int r = hackrf_init();
-    if (r) { fprintf(stderr, "fpvrx: hackrf_init: %s\n", hackrf_error_name(r)); return 0; }
+    if (r) { logmsg("hackrf_init: %s\n", hackrf_error_name(r)); return 0; }
     r = hackrf_open(&hdev);
-    if (r) { fprintf(stderr, "fpvrx: hackrf_open: %s (is another program using it?)\n", hackrf_error_name(r)); hdev = NULL; return 0; }
+    if (r) { logmsg("hackrf_open: %s (is another program using it?)\n", hackrf_error_name(r)); hdev = NULL; return 0; }
     ring = malloc(RING);
     if (!ring) return 0;
     hackrf_set_sample_rate(hdev, C.fs);
-    hackrf_set_baseband_filter_bandwidth(hdev, hackrf_compute_baseband_filter_bw((uint32_t)(C.bbf > 0 ? C.bbf : C.fs)));
+    apply_bbf(C.bbf > 0 ? C.bbf : C.fs);
     hackrf_set_amp_enable(hdev, (uint8_t)C.amp);
     cur_amp = C.amp;
     cur_lna = -1; cur_vga = -1;
     apply_gain(C.lna, C.vga);
     apply_freq(C.freq > 0 ? C.freq : 5800e6);
     r = hackrf_start_rx(hdev, rx_cb, NULL);
-    if (r) { fprintf(stderr, "fpvrx: hackrf_start_rx: %s\n", hackrf_error_name(r)); return 0; }
+    if (r) { logmsg("hackrf_start_rx: %s\n", hackrf_error_name(r)); return 0; }
     if (!C.quiet)
-        fprintf(stderr, "fpvrx: HackRF open, amp %d, LNA %d, VGA %d, auto-freq %s, auto-gain %s\n",
+        logmsg("HackRF open, amp %d, LNA %d, VGA %d, auto-freq %s, auto-gain %s\n",
                 C.amp, cur_lna, cur_vga, C.auto_freq ? "on" : "off", C.auto_gain ? "on" : "off");
     return 1;
 }
@@ -2190,7 +2314,7 @@ static double scan_channels(void)
     #undef CHAN_DB
     qsort(cand, nch, sizeof(cand_t), cmp_cand_pwr);
     if (!C.quiet)
-        fprintf(stderr, "fpvrx: scan  surveyed %d-%d MHz (%d channels) in %d windows, %.2f s\n",
+        logmsg("scan  surveyed %d-%d MHz (%d channels) in %d windows, %.2f s\n",
                 lo, hi, nch, nwin, survey_s);
 
     /* stage 2: verify the strongest candidates. An analog FM signal is ~20 MHz wide, so channels
@@ -2234,7 +2358,7 @@ static double scan_channels(void)
         char nm[64];
         chan_names(cd->mhz, nm, sizeof nm);
         if (!C.quiet) {
-            fprintf(stderr, "fpvrx: scan  %-12s %4d MHz  power %+5.1f dB  %s", nm, cd->mhz, cd->pwr_db,
+            logmsg("scan  %-12s %4d MHz  power %+5.1f dB  %s", nm, cd->mhz, cd->pwr_db,
                     video ? "VIDEO" : "no video");
             if (video) fprintf(stderr, "  (sync %.2f, SNR %.1f dB)", sc, snr);
             fprintf(stderr, "\n");
@@ -2244,7 +2368,7 @@ static double scan_channels(void)
         if (video && cd->pwr_db > best_pwr) { best_pwr = cd->pwr_db; best_f = cd->mhz * 1e6; }
     }
     if (nvl == 0) {
-        if (!C.quiet) fprintf(stderr, "fpvrx: scan  nothing above the noise floor\n");
+        if (!C.quiet) logmsg("scan  nothing above the noise floor\n");
         ui_row(0, 0, "", UI_DIM);
         ui_row(1, 0, "", UI_DIM);
         ui_row(2, 0, "", UI_DIM);
@@ -2279,12 +2403,12 @@ static void usage(void)
         "  --center-ire X    video level to put at the band centre (40)\n"
         "  --rms-target X    IQ level the gain scan aims for, of 127 (40)\n"
         "  --dump-dir DIR    keep the last 2 s of raw IQ; save it to DIR when Enter is pressed\n"
-        "                    or when the picture quality collapses\n"
+        "                    or when the picture collapses (weak signal, or sync lost at good SNR)\n"
         "  --rec-dir DIR     where recordings go; 'r' in the terminal starts/stops recording\n"
         "  --record          start recording right away (to --rec-dir, default .)\n"
         "  --rec-codec C     auto (GPU H.265, GPU H.264, CPU H.264), hevc, h264, x265, x264\n"
         "  --rec-mode M      clean (camera + Betaflight OSD), stats (with this receiver's channel,\n"
-        "                    signal and stats overlays), or both: two files per recording (clean)\n"
+        "                    signal and stats overlays), or both: two files per recording (both)\n"
         "  --bb-filter MHZ   HackRF baseband (anti-alias) filter, rounded down to its steps\n"
         "                    (1.75 .. 28 MHz; default: the sample rate, i.e. 20)\n"
         "  --fs HZ           input sample rate (20e6)\n"
@@ -2369,7 +2493,7 @@ int main(int argc, char **argv)
             if (!strcmp(optarg, "clean") || !strcmp(optarg, "raw")) g_rec_mode = REC_CLEAN;
             else if (!strcmp(optarg, "stats")) g_rec_mode = REC_STATS;
             else if (!strcmp(optarg, "both")) g_rec_mode = REC_CLEAN | REC_STATS;
-            else { fprintf(stderr, "fpvrx: --rec-mode clean|stats|both\n"); return 1; }
+            else { logmsg("--rec-mode clean|stats|both\n"); return 1; }
             break;
         default: usage(); return o == 'h' ? 0 : 1;
         }
@@ -2399,7 +2523,7 @@ int main(int argc, char **argv)
     }
 
     if (!C.quiet)
-        fprintf(stderr, "fpvrx: fs %.3f MS/s, %.2f samples/line, %d demod + %d decode threads, out %dx%d rgb24\n",
+        logmsg("fs %.3f MS/s, %.2f samples/line, %d demod + %d decode threads, out %dx%d rgb24\n",
                 C.fs / 1e6, Lin, C.workers, C.decoders, C.width, 2 * C.vlines);
 
     if ((C.freq > 0 || do_scan) && !open_hackrf()) return 1;
@@ -2419,7 +2543,7 @@ int main(int argc, char **argv)
             if (f > 0) {
                 C.freq = f;
                 chan_label(f, lab, sizeof lab);
-                if (!C.quiet) fprintf(stderr, "fpvrx: scan  -> %s\n", lab);
+                if (!C.quiet) logmsg("scan  -> %s\n", lab);
                 ui_row(0, 0, "", UI_DIM);
                 ui_row(2, 0, "", UI_DIM);
                 pthread_mutex_lock(&uimx);
@@ -2432,11 +2556,11 @@ int main(int argc, char **argv)
             if (fallback > 0) {
                 C.freq = fallback;
                 chan_label(fallback, lab, sizeof lab);
-                if (!C.quiet) fprintf(stderr, "fpvrx: scan  no video found; using %s\n", lab);
+                if (!C.quiet) logmsg("scan  no video found; using %s\n", lab);
                 ui_set(1, "NO ANALOG VIDEO FOUND", "using the requested frequency", -1);
                 break;
             }
-            if (!C.quiet) fprintf(stderr, "fpvrx: scan  no analog video found\n");
+            if (!C.quiet) logmsg("scan  no analog video found\n");
             if (scan_only || g_stop) break;
             ui_set(1, "NO ANALOG VIDEO FOUND", "is the VTX on?  rescanning in 2 s", -1);
             ms_sleep(2000);
@@ -2456,9 +2580,9 @@ int main(int argc, char **argv)
 
     if (hdev && g_dump_dir) {
         if (mkdir(g_dump_dir, 0755) && errno != EEXIST)
-            fprintf(stderr, "fpvrx: can't create %s: %s\n", g_dump_dir, strerror(errno));
+            logmsg("can't create %s: %s\n", g_dump_dir, strerror(errno));
         dbuf = malloc((size_t)DUMPN * BLK * 2);
-        if (!dbuf) fprintf(stderr, "fpvrx: no memory for the dump buffer; dumps off\n");
+        if (!dbuf) logmsg("no memory for the dump buffer; dumps off\n");
         else {
             pthread_t dt;
             pthread_create(&dt, NULL, dump_thr, NULL);
@@ -2474,7 +2598,7 @@ int main(int argc, char **argv)
         }
         pthread_create(&kt2, NULL, key_thr, NULL);
         if (!C.quiet)
-            fprintf(stderr, "fpvrx: keys here: s = stats on/off, %sq = quit%s\n",
+            logmsg("keys here: s = stats on/off, b = filter 15/20 MHz, %sq = quit%s\n",
                     g_rec_dir ? "r = record on/off, " : "",
                     dbuf ? ", d or Enter = save the last 2 s of raw signal" : "");
     }
@@ -2508,12 +2632,12 @@ int main(int argc, char **argv)
         if (!C.quiet) {
             double bu = g_burst;
             if (hdev)
-                fprintf(stderr, "fpvrx: %4.1f MS/s %3.0f f/s drop %ld %s burst %4.1f | %.3f MHz off %+5.0f kHz | amp %d LNA %2d VGA %2d rms %3.0f SNR %4.1f dB | ovf %ld\n",
+                logmsg("%4.1f MS/s %3.0f f/s drop %ld %s burst %4.1f | %.3f MHz off %+5.0f kHz | amp %d LNA %2d VGA %2d bb %2.0f rms %3.0f SNR %4.1f dB | ovf %ld\n",
                         (b - pb) * (double)BLK / dt / 1e6, (f - pf) / dt, (long)st_fdrop,
                         sy_locked ? "LOCK" : "hunt", bu, cur_freq / 1e6, ct_off / 1e3,
-                        cur_amp, cur_lna, cur_vga, ct_rms, ct_snr, (long)st_ovf);
+                        cur_amp, cur_lna, cur_vga, cur_bbf / 1e6, ct_rms, ct_snr, (long)st_ovf);
             else
-                fprintf(stderr, "fpvrx: %5.1f MS/s  %3.0f fields/s  drop %ld  %s pol %+d  L %.2f  sync-blank %.3f  burst %.1f IRE  relock %ld  backlog %ld\n",
+                logmsg("%5.1f MS/s  %3.0f fields/s  drop %ld  %s pol %+d  L %.2f  sync-blank %.3f  burst %.1f IRE  relock %ld  backlog %ld\n",
                         (b - pb) * (double)BLK / dt / 1e6, (f - pf) / dt, (long)st_fdrop,
                         sy_locked ? "LOCK" : "hunt", sy_pol, sy_L, sy_blank - sy_tip, bu,
                         (long)st_relock, (long)st_rwait);
@@ -2529,7 +2653,7 @@ int main(int argc, char **argv)
         hackrf_stop_rx(hdev);
         hackrf_close(hdev);
         hackrf_exit();
-        if (!C.quiet) fprintf(stderr, "fpvrx: HackRF closed (last: %.3f MHz, LNA %d, VGA %d)\n", cur_freq / 1e6, cur_lna, cur_vga);
+        if (!C.quiet) logmsg("HackRF closed (last: %.3f MHz, LNA %d, VGA %d)\n", cur_freq / 1e6, cur_lna, cur_vga);
     }
     (void)rd; (void)sy; (void)wr; (void)ct;
     rec_shutdown();                               /* let ffmpeg finish the file */

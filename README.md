@@ -30,7 +30,7 @@ Turn the drone's video transmitter (VTX) on first, then:
 ./fpv.sh 5917         # skip the scan: start at 5917 MHz and auto-tune from there
 ./fpv.sh scan --bands ABEFR      # scan only some bands
 REC=1 ./fpv.sh                   # record from the start
-REC_MODE=both ./fpv.sh           # record a clean file and an "RX stats" file
+REC_MODE=clean ./fpv.sh          # record only the clean file (default: clean + "RX stats" files)
 ```
 
 `fpv.sh` runs `fpvrx` and pipes the video into `ffplay`. Extra arguments are passed through to `fpvrx` (see `./fpvrx --help`).
@@ -41,6 +41,7 @@ REC_MODE=both ./fpv.sh           # record a clean file and an "RX stats" file
 |---|---|
 | `r` | start / stop recording |
 | `s` | show / hide the stats row |
+| `b` | switch the HackRF baseband filter between 15 and 20 MHz (for A/B tests: the log prints the average SNR of each setting at every switch) |
 | `d` or Enter | save the last 2 s of raw radio signal (for debugging) |
 | `q` | quit (Ctrl-C works too; press it twice to force) |
 
@@ -52,10 +53,10 @@ REC_MODE=both ./fpv.sh           # record a clean file and an "RX stats" file
 | `FIXED=1` | | turn off automatic frequency and gain control |
 | `BBF` | 20 | HackRF baseband (anti-alias) filter in MHz; libhackrf rounds down to its steps (…, 10, 12, 14, 15, 20, 24, 28) |
 | `REC=1` | | record from the start |
-| `REC_MODE` | `clean` | `clean`, `stats` or `both` |
+| `REC_MODE` | `both` | `both`, `clean` or `stats` |
 | `REC_CODEC` | `auto` | `auto`, `hevc`, `h264`, `x265`, `x264` |
 | `RECS` | `./recordings` | where recordings go |
-| `DUMPS` | `./dumps` | where raw-signal snapshots go (~84 MB each) |
+| `DUMPS` | `./dumps` | where raw-signal snapshots go (~84 MB each). Also saved automatically (with a `.txt` of the receiver state) when the signal gets weak (`-weak`, not when it vanishes) or when sync is lost although the signal is good (`-synclost`). |
 | `VLINES`, `WIDTH`, `SCALE` | 240, 740, 720 | lines per field, samples per line, window height |
 
 ## What's on screen
@@ -63,6 +64,7 @@ REC_MODE=both ./fpv.sh           # record a clean file and an "RX stats" file
 - **Top left:** the channel (e.g. `R8  5917.1 MHz`), 5 signal bars coloured red/yellow/green, and the signal level in dBm.
   - The dBm figure is estimated from the ADC level and the gain settings. It's approximate, roughly ±5 dB.
   - A blinking **REC** shows while recording.
+- **Top right:** the time of day from this PC's clock, to 1/100 s (`22:41:05.37`). It's the moment the frame's last line arrived from the HackRF, so it lines up with the timestamps in the terminal log. It's in the live view and the `-stats` recording; the clean recording has no overlays.
 - **Bottom row (green; `s` toggles):**
 
   | stat | meaning |
@@ -70,11 +72,11 @@ REC_MODE=both ./fpv.sh           # record a clean file and an "RX stats" file
   | SNR | video signal-to-noise ratio, measured on the sync pulses |
   | fps | output frame rate (59.94 when locked) |
   | lag | time from the samples arriving over USB to the frame reaching ffplay. ffplay adds about 1–2 frames; the camera and VTX add their own delay. |
-  | AMP, LNA, VGA | current gain settings. For a few seconds after locking this reads **GAIN SCAN** (yellow) while the receiver compares LNA settings; the other stats stay live meanwhile. |
+  | AMP, LNA, VGA, BB | current gain settings, and the baseband filter in MHz (shown once `BBF`/`--bb-filter` is set or `b` pressed). For a few seconds after locking this reads **GAIN SCAN** (yellow) while the receiver compares LNA settings; the other stats stay live meanwhile. If the signal fades during the comparison, it keeps the old gains and retries later. |
   | rms, clip | ADC level (of 127) and the fraction of samples clipping |
   | off | how far the signal is from the tuned frequency |
   | burst | colour burst strength (IRE) |
-  | ovf | samples dropped because the computer fell behind (should stay 0) |
+  | ovf | samples dropped because the computer fell behind; shown only when not 0 |
 
 ## Recording
 
@@ -82,8 +84,8 @@ Recordings are MP4 files in `recordings/`, named like `fpv-20261205-214321-R8-59
 
 - **Modes:**
   - `clean`: the camera picture, including the drone's Betaflight OSD.
-  - `stats`: the same picture with the channel panel and stats row burned in (`-stats.mp4`).
-  - `both`: both files, sharing start and stop.
+  - `stats`: the same picture with the channel panel, clock and stats row burned in (`-stats.mp4`).
+  - `both` (the default): both files, sharing start and stop.
 - **Encoders:** the first one that works, in this order:
   1. NVIDIA NVENC H.265;
   2. NVENC H.264;

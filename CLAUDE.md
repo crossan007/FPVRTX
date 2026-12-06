@@ -36,20 +36,23 @@ Pipeline: `rx_cb` → ring buffer → `reader_thr` → `worker_thr`/`demod` ×4 
 | `demod` | DC removal, FM discriminator, video FIR, per 2^18-sample block |
 | `sync_thr` | h-sync tracker (both edges; outliers move the timing only when 4 agree; loop gain falls with timing noise), IRE levels, line resampling to 910 samples/line, vsync flywheel (accepts vsync only near line 255+ unless lock is lost) |
 | `decode_field` | NTSC colour from per-line burst phase, chroma low-pass/subtraction, colour killer |
-| `writer_thr` | bob/weave, OSD (`draw_rx_osd`: top-left channel/bars/dBm, bottom green stats row; `draw_rec_ind`), scan/no-signal screens (`render_status`), recorder feed |
+| `writer_thr` | bob/weave, OSD (`draw_rx_osd`: top-left channel/bars/dBm, top-right clock = the field's USB arrival time on the wall clock, bottom green stats row; `draw_rec_ind`), scan/no-signal screens (`render_status`), recorder feed |
 | `agc_thr` | 10 Hz on the ADC-side meter: deadband rms 10–115, cut on clipping, one-step raise near the floor up to a gain ceiling (`gmax`), amp off when out of cut range; also smooths the meter for the OSD |
-| `ctl_thr` | 1 Hz: frequency centring (median of 3 clean readings), one-off LNA `gain_scan`, auto raw-IQ dump on quality collapse |
+| `ctl_thr` | 1 Hz: frequency centring (median of 3 clean readings), one-off LNA `gain_scan` (abandoned and retried, up to 4 tries, if the level is unsteady), auto raw-IQ dumps (`-weak`: SNR collapse while sync is still found, up to 3; `-synclost`: sync lost or <50 fields/s for 2 s while SNR > 18 dB, up to 2, 30 s apart; each with a `.txt` of receiver state), per-setting SNR averages for the `b` filter A/B |
 | `scan_channels` | startup survey (16 MHz windows, `ring_flush` on every retune), `video_check` of candidates; channels within 12 MHz of a stronger one count as the same transmitter; the winner is chosen by power |
 | `rec_thr` ×2 | `RS[0]` clean, `RS[1]` stats; queue → ffmpeg child (own process group, fragmented MP4); encoder picked once by `rec_pick_encoder` |
-| `key_thr` | raw tty keys via `read(2)` (r/s/d/q) |
+| `key_thr` | raw tty keys via `read(2)` (r/s/b/d/q; `b` toggles the baseband filter 15/20 MHz via `apply_bbf`) |
 | `dump_thr` | writes the rolling 2 s raw-IQ buffer (`dbuf`) |
 
 ## Things that bit us (keep them fixed)
+
+- **Log through `logmsg()`, not `fprintf(stderr, ...)`.** It prefixes the wall-clock time (`22:41:05.37 fpvrx: ...`, matching the OSD clock) and writes the line in one piece so threads can't interleave. Debug output (`field`, `T`) stays plain.
 
 - **Never read stdin with stdio in a thread.** A thread blocked in `fgets` holds the stdin lock, and `exit()` then deadlocks (the "can't Ctrl-C back to the shell" bug). That's why main ends with `_exit` after `rec_shutdown()` and `tty_restore()`.
 - **Flush the ring after every retune.** When the reader isn't running (during the scan), the ring keeps filling with samples from the old frequency.
 - **Don't snap h-sync timing to a single noisy measurement.** That caused the "alternating lines shifted left/right" artifact on weak signals. The weak-signal tests cover it.
 - **Don't choose scan winners by SNR.** An off-channel neighbour 8 MHz away can read higher.
+- **The gain scan must not compare settings across a fade.** With the drone moving, the level swings 10–20 dB between measurements, so the SNR follows the fade, not the setting. `try_gain` marks a result `steady` only if the level held within 6 dB and sat within 6 dB of target.
 - **The AGC must not chase fades** beyond the gain ceiling. Above it, the receiver's own noise dominates and extra gain only clips when the signal returns.
 - **ffplay needs `-autoexit`,** or quitting fpvrx leaves the window and fpv.sh hanging.
 - **The vsync detector must not latch.** A run of more than 12 consecutive lines flagged as vsync is noise, not vsync: `sync_thr` drops it (`vrun`) and resets `in_v`. Reset the run counter on every unflagged line, or one long run suppresses every later vsync.
@@ -65,4 +68,4 @@ Pipeline: `rx_cb` → ring buffer → `reader_thr` → `worker_thr`/`demod` ×4 
 | `FPVRX_OSD=1` | the OSD when decoding files |
 | `--snap FILE --snap-frame N` | saves a frame as PPM |
 | `--null` | no video output |
-| raw dumps | `dumps/*.iq`, int8 IQ at 20 MS/s; decode with `./fpvrx < file` |
+| raw dumps | `dumps/*.iq`, int8 IQ at 20 MS/s; decode with `./fpvrx < file`. Name ends `-manual`, `-weak` or `-synclost` (older ones: `-auto`); the `.txt` beside it has gains, filter, rms, SNR, fields/s at capture |
