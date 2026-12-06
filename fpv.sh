@@ -15,6 +15,7 @@
 #      DUMPS (where raw-IQ snapshots go, ./dumps; ~84 MB each)
 #      REC=1  record from the start (or press r in this terminal to start/stop)
 #      RECS (where recordings go, ./recordings)   REC_CODEC auto|hevc|h264|x265|x264
+#      REC_MODE clean (camera + Betaflight OSD) | stats (with the receiver overlays) | both
 #
 # keys in this terminal: r record on/off, s stats on/off, d save raw IQ, q quit
 set -euo pipefail
@@ -32,7 +33,7 @@ DIR=$(cd "$(dirname "$0")" && pwd)
 FPVRX="$DIR/fpvrx"
 DUMPS=${DUMPS:-$DIR/dumps}   # raw-IQ snapshots: press Enter in this terminal, or automatic on a quality drop
 RECS=${RECS:-$DIR/recordings}
-RECOPT=(--rec-dir "$RECS" --rec-codec "${REC_CODEC:-auto}")
+RECOPT=(--rec-dir "$RECS" --rec-codec "${REC_CODEC:-auto}" --rec-mode "${REC_MODE:-clean}")
 [[ "${REC:-0}" == 1 ]] && RECOPT+=(--record)
 [[ -x "$FPVRX" ]] || { echo "build first: gcc -O3 -march=native -ffast-math -pthread -o fpvrx fpvrx.c -lm -l:libhackrf.so.0" >&2; exit 1; }
 
@@ -58,6 +59,6 @@ if [[ -n "${WAYLAND_DISPLAY:-}" ]]; then export SDL_VIDEODRIVER=${SDL_VIDEODRIVE
          --vlines "$VLINES" --width "$WIDTH" --dump-dir "$DUMPS" "${RECOPT[@]}" "$@" \
   | ffplay -hide_banner -loglevel error \
       -f rawvideo -pixel_format rgb24 -video_size "${WIDTH}x${H}" -framerate 120 \
-      -fflags nobuffer -flags low_delay -framedrop -sync ext \
+      -fflags nobuffer -flags low_delay -framedrop -sync ext -autoexit \
       -vf "setsar=sar=${SAR}" -x "$WIN_W" -y "$SCALE" \
       -window_title "$TITLE" -i -
