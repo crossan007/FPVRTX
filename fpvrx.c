@@ -896,7 +896,8 @@ static void *sync_thr(void *arg)
     double t = 0, L = Lin, tip = 0, blank = 0, hunt_from = 0, wavg = 4.7e-6 * C.fs;
     int outl = 0, vfree = 2, fpar = 0;
     double oe[8] = { 0 }, ev = 0;
-    int vrun = 0;
+    int vrun = 0, vend = 0;     /* lines flagged as vsync in a row: so far, in the run that just ended */
+    long lnum = 0, vcand = -1000;   /* lines tracked; where the last unconfirmed early vsync ended */
     double ch_pk = -1;          /* smoothed peak deviation, Hz (-1 = not measured yet) */
     double cm_tip = 0, cm_blank = 0; long cm_n = 0;   /* levels gathered for the next measurement */
     /* unlocked: polarity tries and the hunt's levels each look at PW samples, so once per PW
@@ -955,7 +956,9 @@ static void *sync_thr(void *arg)
                (100 IRE = blank + 2.5 x (blank - tip)), both relative to the LO, so an off-centre
                carrier widens it too. Measured over CH_LINES lines (whatever the block size) and
                smoothed (~10 measurements). */
-            if (locked) { cm_tip += lm.tip; cm_blank += lm.blank; cm_n += lm.lvln; }
+            /* not while the ADC clips (>0.1% of samples): the levels are distorted, and at startup
+               (22% clipped, before the AGC caught up) it opened to +-7.5 MHz for 2 s */
+            if (locked && lm.clip * 1000 <= lm.nsamp * 2) { cm_tip += lm.tip; cm_blank += lm.blank; cm_n += lm.lvln; }
             else cm_tip = cm_blank = cm_n = 0;
             if (C.chan_bw > 0 && cm_n >= CH_LINES) {
                 double tp = cm_tip / cm_n, bl = cm_blank / cm_n, sp = bl - tp;
@@ -1046,17 +1049,26 @@ static void *sync_thr(void *arg)
 
             /* a vertical interval flags ~3 lines; dozens in a row mean the levels are wrong (or it's
                noise), and treating them as vsync would freeze the level tracking for good */
-            vrun = (bf || bs) ? vrun + 1 : 0;
+            if (bf || bs) vrun++; else { vend = vrun; vrun = 0; }
             if (vrun > 12) { bf = bs = 0; in_v = 0; }
             if (bf || bs) {
                 in_v = 1; last_bf = bf; last_bs = bs;
             } else {
                 if (in_v) {
                     /* vsync just ended: this is line 7 of the new field. Flywheel: a real
-                       vsync arrives ~line 269 of the old count, so ignore early ones (noise)
-                       unless vertical lock has been lost for a couple of fields. */
+                       vsync arrives ~line 269 of the old count, so ignore early ones (noise).
+                       Once vertical lock has been lost for a couple of fields, take an early one
+                       only if another came one field (260-265 lines) before it: in a deep fade
+                       noise flags runs of 2-8 lines, like a real vsync's 3-4, and taking any of
+                       them made slivers of 12-56 lines, 65-73 fields/s and a jumping picture. */
                     in_v = 0;
-                    if (fline >= 255 || vfree >= 2) {
+                    int take = fline >= 255;
+                    if (!take && vfree >= 2 && vend >= 2) {
+                        long d = lnum - vcand;
+                        take = d >= 260 && d <= 265;    /* one field after the last candidate */
+                        vcand = lnum;
+                    }
+                    if (take) {
                         int parity = (last_bf && !last_bs) ? 1 : 0;
                         emit_field(cf, fline);
                         cf = acquire_field(parity);
@@ -1073,6 +1085,7 @@ static void *sync_thr(void *arg)
                 }
             }
             lm.lines++;
+            lnum++;
             if (cf && fline < FLINES) memcpy(cf->v[fline], line, sizeof line);
             if (++fline >= 271) {             /* vsync missed: coast at the field rate */
                 emit_field(cf, fline);
@@ -3156,6 +3169,7 @@ static void *writer_thr(void *arg)
             u = UI;
             pthread_mutex_unlock(&uimx);
             if (now - fps_t0 >= 1.0) { fps = nvid / (now - fps_t0); nvid = 0; fps_t0 = now; }
+            g_fps_out = fps;                           /* no video: the stats must fall, not hold */
             if (!u.active) {
                 if (now - last_field < 0.5) continue;
                 char lab[96];
@@ -3562,6 +3576,7 @@ static void *agc_thr(void *arg)
     double ushort_t0 = 0;
     while (!quit && !g_stop) {
         ms_sleep(100);
+        if (quit || g_stop || hw_closed) break;     /* shutting down: the stream is stopping, not short */
         long n = fa_take(&rms, &clip);
         {
             double now = mono_now();
