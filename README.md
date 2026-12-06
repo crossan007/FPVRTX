@@ -147,6 +147,7 @@ Recordings are MP4 files in `recordings/`, named like `fpv-20261205-214321-R8-59
 | `ovf` keeps rising | The CPU or USB can't keep up: close other heavy programs, or use a USB port on a different controller. |
 | recording says NVENC unavailable | The NVIDIA kernel driver and libraries don't match (common right after a driver update): reboot. It falls back to CPU H.264 meanwhile. |
 | ffplay window fails to open (GLX errors) | Under Wayland, `fpv.sh` sets `SDL_VIDEODRIVER=wayland`. Set it yourself if you run ffplay by hand. |
+| red **USB TOO SLOW** box | Fewer than 20 MS/s arrive over USB, so samples are missing and sync fails. Another device is using the same USB controller or hub (a webcam streaming, for example). Move the HackRF to another port, ideally one without a hub (`lsusb -t`), or stop the other device. |
 | "can't connect to a Wayland display" | Not on a Wayland desktop: use `PLAYER=ffplay ./fpv.sh`. |
 | picture breaks up although the signal is good | Save it for analysis: `./fpv.sh 5917 --capture dumps/session.iq` records every sample of the run (2.4 GB a minute) so the failure can be decoded again offline; note the time it happened. |
 

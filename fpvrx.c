@@ -393,9 +393,11 @@ static size_t rhead = 0, rtail = 0;
 static pthread_mutex_t rmx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t rcv = PTHREAD_COND_INITIALIZER;
 static volatile long st_ovf = 0;
+static volatile double g_usb_short = 0;    /* > 0: the sample rate arriving over USB (S/s) is short */
 /* fast level meter, measured here at the ADC so the AGC sees its own changes within
    milliseconds instead of after the pipeline's backlog (guarded by rmx) */
 static long fa_pwr = 0, fa_n = 0, fa_clip = 0;
+static long usb_n = 0;              /* samples received over USB since the start (rmx) */
 /* arrival log: ring position after each USB transfer, and when it came (guarded by rmx) */
 #define TQN 2048
 static struct { size_t end; double t; } tq[TQN];
@@ -413,6 +415,7 @@ static void ring_push(const uint8_t *buf, size_t n)
         }
         pthread_mutex_lock(&rmx);
         fa_pwr += pw; fa_n += (long)(n / 2); fa_clip += cl;
+        usb_n += (long)(n / 2);
         pthread_mutex_unlock(&rmx);
     }
     pthread_mutex_lock(&rmx);
@@ -2545,6 +2548,29 @@ static void draw_lat_osd(uint8_t *img, int W, int H, int yb)
     stat_band(img, W, H, c, nc, yb - (2 * FR.h + 8));
 }
 
+/* a red warning while the USB stream arrives short (g_usb_short), centred on row cy */
+static void draw_usb_warn(uint8_t *img, int W, int H, int cy)
+{
+    double r = g_usb_short;
+    if (r <= 0) return;
+    char l1[64], l2[64];
+    const char *l0 = "USB TOO SLOW";
+    snprintf(l1, sizeof l1, "%.1f of %.0f MS/s arriving", r / 1e6, C.fs / 1e6);
+    snprintf(l2, sizeof l2, "another device on this USB port/hub?");
+    int w0 = text_w(l0, &FL), w1 = text_w(l1, &FS), w2 = text_w(l2, &FS);
+    int bw = w0 > w1 ? w0 : w1;
+    bw = (bw > w2 ? bw : w2) + 40;
+    int bh = FL.h + 2 * FS.h + 44, bx = (W - bw) / 2, by = cy - bh / 2;
+    fill_rect(img, W, H, bx, by, bw, bh, 0, 0, 0, 200);
+    fill_rect(img, W, H, bx, by, bw, 3, 230, 40, 40, 255);
+    fill_rect(img, W, H, bx, by + bh - 3, bw, 3, 230, 40, 40, 255);
+    fill_rect(img, W, H, bx, by, 3, bh, 230, 40, 40, 255);
+    fill_rect(img, W, H, bx + bw - 3, by, 3, bh, 230, 40, 40, 255);
+    draw_text(img, W, H, (W - w0) / 2, by + 14, l0, &FL, 255, 60, 60);
+    draw_text(img, W, H, (W - w1) / 2, by + 22 + FL.h, l1, &FS, 255, 90, 90);
+    draw_text(img, W, H, (W - w2) / 2, by + 28 + FL.h + FS.h, l2, &FS, 255, 90, 90);
+}
+
 /* top-left: channel + signal bars + level.  Bottom: a two-line table of receiver stats, and
    with g_stats 2 a second one above it with the sync tracker's state. */
 /* wall: the PC's clock when the frame's last line arrived over USB */
@@ -2568,6 +2594,7 @@ static void draw_rx_osd(uint8_t *img, int W, int H, double fps, double lat, doub
     draw_bars(img, W, H, bx, 12, FS.h - 4, rssi_bars(dbm));
     draw_text(img, W, H, bx + bw + 10, 11 + (FS.h - FT.h) / 2, lvl, &FT, 200, 205, 215);
 
+    draw_usb_warn(img, W, H, H / 2);
     draw_lat_osd(img, W, H, H - g_stats * (2 * FR.h + 8));
     if (!g_stats) return;
     /* Bottom: a two-line table, one column per measurement, the name (dim) over the value. Values
@@ -3087,6 +3114,13 @@ static void *writer_thr(void *arg)
         field_t *g = NULL;
         int R = 0, fin = 0, stop = 0, fav = 0;
         double ftarr = 0;
+        /* live: wake at least every 33 ms so status screens keep updating. One deadline for the
+           whole wait: every block wakes this loop, and a deadline renewed at each wake never came,
+           so the no-signal screen never showed while the HackRF streamed noise. */
+        struct timespec dl;
+        clock_gettime(CLOCK_REALTIME, &dl);
+        dl.tv_nsec += 33000000;
+        if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; }
         pthread_mutex_lock(&mx);
         for (;;) {
             field_t *c = &fields[next % NFIELD];
@@ -3096,12 +3130,7 @@ static void *writer_thr(void *arg)
             }
             if (decoders_alive == 0 || quit) { stop = 1; break; }
             if (!g_live) { pthread_cond_wait(&cv, &mx); continue; }
-            /* live: wake at least every 33 ms so status screens keep updating */
-            struct timespec ts;
-            clock_gettime(CLOCK_REALTIME, &ts);
-            ts.tv_nsec += 33000000;
-            if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
-            if (pthread_cond_timedwait(&cv, &mx, &ts) == ETIMEDOUT) break;
+            if (pthread_cond_timedwait(&cv, &mx, &dl) == ETIMEDOUT) break;
         }
         pthread_mutex_unlock(&mx);
         if (stop) break;
@@ -3128,6 +3157,7 @@ static void *writer_thr(void *arg)
             if (now - last_status < 1.0 / 30) continue;
             last_status = now;
             render_status(out, W, H, &u);
+            draw_usb_warn(out, W, H, H * 3 / 4);       /* below the status screen's channel row */
             if (!out_frame(out, fsz, 0)) {
                 pthread_mutex_lock(&mx); quit = 1; wake(); pthread_mutex_unlock(&mx);
                 break;
@@ -3494,9 +3524,43 @@ static void *agc_thr(void *arg)
     int low = 0, sinceclip = 100;
     double rms, clip;
     fa_take(&rms, &clip);
+    /* USB bandwidth: when the bus can't carry the HackRF's 40 MB/s (another device streaming on the
+       same controller or hub, e.g. a webcam), the HackRF drops samples before sending them. The
+       stream then arrives short of 20 MS/s and with gaps that break sync. Watched over a sliding
+       second (a USB transfer is 0.66% of it), flagged below 98.5% (a webcam on the same hub left
+       96.5%, and sync failed), cleared after 2 s at full rate. */
+    enum { UW = 10 };
+    long un[UW] = { 0 }, n_prev;
+    double ut[UW] = { 0 }, t_prev = mono_now(), t_start = t_prev;
+    pthread_mutex_lock(&rmx); n_prev = usb_n; pthread_mutex_unlock(&rmx);
+    int ui = 0, ugood = 0;
+    double ushort_t0 = 0;
     while (!quit && !g_stop) {
         ms_sleep(100);
         long n = fa_take(&rms, &clip);
+        {
+            double now = mono_now();
+            pthread_mutex_lock(&rmx); long nu = usb_n; pthread_mutex_unlock(&rmx);
+            un[ui % UW] = nu - n_prev; ut[ui % UW] = now - t_prev; ui++;
+            t_prev = now; n_prev = nu;
+            if (ui >= UW && now - t_start > 2.0) {
+                long sn = 0; double st = 0;
+                for (int i = 0; i < UW; i++) { sn += un[i]; st += ut[i]; }
+                double rate = sn / st;
+                if (rate < 0.985 * C.fs) {
+                    if (g_usb_short == 0) {
+                        ushort_t0 = now;
+                        logmsg("USB: only %.1f of %.1f MS/s arriving: the bus is short of bandwidth "
+                               "(another device streaming on the same USB controller or hub?)\n", rate / 1e6, C.fs / 1e6);
+                    }
+                    g_usb_short = rate;
+                    ugood = 0;
+                } else if (g_usb_short > 0 && ++ugood >= 20) {
+                    logmsg("USB: full rate again (%.1f MS/s) after %.1f s short\n", rate / 1e6, now - ushort_t0 - 2.0);
+                    g_usb_short = 0;
+                }
+            }
+        }
         if (n < (long)(0.05 * C.fs)) continue;          /* stalled stream */
         /* smoothed level for the on-screen signal meter (~0.3 s) */
         g_lvl_rms = g_lvl_rms > 0 ? g_lvl_rms + 0.3 * (rms - g_lvl_rms) : rms;
