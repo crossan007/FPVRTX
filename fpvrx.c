@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -223,10 +224,25 @@ static size_t rhead = 0, rtail = 0;
 static pthread_mutex_t rmx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t rcv = PTHREAD_COND_INITIALIZER;
 static volatile long st_ovf = 0;
+/* fast level meter, measured here at the ADC so the AGC sees its own changes within
+   milliseconds instead of after the pipeline's backlog (guarded by rmx) */
+static long fa_pwr = 0, fa_n = 0, fa_clip = 0;
 
 static int rx_cb(hackrf_transfer *t)
 {
     size_t n = (size_t)t->valid_length & ~(size_t)1;
+    {
+        const int8_t *b = (const int8_t *)t->buffer;
+        long pw = 0, cl = 0;
+        for (size_t i = 0; i < n; i++) {
+            int a = b[i];
+            pw += a * a;
+            cl += (a >= 127) | (a <= -127);
+        }
+        pthread_mutex_lock(&rmx);
+        fa_pwr += pw; fa_n += (long)(n / 2); fa_clip += cl;
+        pthread_mutex_unlock(&rmx);
+    }
     pthread_mutex_lock(&rmx);
     if (rhead - rtail + n > RING) {
         st_ovf++;
@@ -260,6 +276,13 @@ static int ring_read(void *buf, size_t n)
     return 1;
 }
 
+/* rolling copy of the last ~2 s of raw IQ, written to disk on request (--dump-dir) */
+#define DUMPN 160                       /* blocks: 160 * 2^18 samples = 2.1 s at 20 MS/s */
+static int8_t *dbuf = NULL;
+static long dpos = 0;
+static int dumping = 0;
+static pthread_mutex_t dmx = PTHREAD_MUTEX_INITIALIZER;
+
 static void *reader_thr(void *arg)
 {
     (void)arg;
@@ -275,6 +298,11 @@ static void *reader_thr(void *arg)
         memcpy(s->raw, hist, sizeof hist);
         if (!(hdev ? ring_read(s->raw + HIST * 2, BLK * 2) : read_full(0, s->raw + HIST * 2, BLK * 2))) break;
         memcpy(hist, s->raw + BLK * 2, sizeof hist);
+        if (dbuf) {
+            pthread_mutex_lock(&dmx);
+            if (!dumping) memcpy(dbuf + (size_t)(dpos++ % DUMPN) * BLK * 2, s->raw + HIST * 2, (size_t)BLK * 2);
+            pthread_mutex_unlock(&dmx);
+        }
         pthread_mutex_lock(&mx);
         s->seq = seq;
         s->state = S_FILLED;
@@ -501,6 +529,7 @@ static field_t *acquire_field(int parity)
 }
 
 static int g_debug = 0;
+static int cmp_double(const void *a, const void *b);
 
 static void emit_field(field_t *f, int nlines)
 {
@@ -520,6 +549,7 @@ static void *sync_thr(void *arg)
     int locked = 0, miss = 0, in_v = 0, last_bf = 0, last_bs = 0, fline = 0;
     double t = 0, L = Lin, tip = 0, blank = 0, hunt_from = 0, wavg = 4.7e-6 * C.fs;
     int outl = 0, vfree = 2, fpar = 0;
+    double oe[8] = { 0 }, ev = 0;
     const double W = 1.5e-6 * C.fs;
     field_t *cf = acquire_field(0);
     float line[SPL];
@@ -664,14 +694,25 @@ static void *sync_thr(void *arg)
                     wavg += 0.01 * ((xt - xl) - wavg);
                 }
                 double err = meas - p;
-                if (fabs(err) > 4 && ++outl <= 3) {
-                    t = p;                              /* lone outlier (FM click): coast */
-                } else {
-                    if (outl > 3) { t = meas; }         /* persistent: the timing really moved */
-                    else {
-                        L += 0.003 * err;
-                        t = p + 0.15 * err;
+                if (fabs(err) > 4) {
+                    /* outlier: an FM click, or the timing really jumped (dropped samples).
+                       Coast, and move only when several outliers agree on where the edge went;
+                       in heavy noise they scatter, and snapping to any one shifts a line. */
+                    t = p;
+                    oe[outl++ & 7] = err;
+                    if (outl >= 4) {
+                        double a[4];
+                        for (int k = 0; k < 4; k++) a[k] = oe[(outl - 1 - k) & 7];
+                        qsort(a, 4, sizeof(double), cmp_double);
+                        if (a[3] - a[0] < 3) { t = p + (a[1] + a[2]) / 2; outl = 0; }
+                        else if (outl >= 24) { t = meas; outl = 0; }   /* lost: take what we see */
                     }
+                } else {
+                    /* loop gain falls as the timing noise rises: average more when it's noisy */
+                    ev += 0.02 * (err * err - ev);
+                    double g = 1.0 / (1.0 + ev / 0.5);
+                    L += 0.003 * g * err;
+                    t = p + 0.15 * g * err;
                     if (L < Lin * 0.99) L = Lin * 0.99;
                     if (L > Lin * 1.01) L = Lin * 1.01;
                     outl = 0;
@@ -1022,7 +1063,6 @@ static void *writer_thr(void *arg)
 
 static double cur_freq;
 static int cur_lna, cur_vga, g_scanned = 0;
-static int cmp_double(const void *a, const void *b);
 static volatile double ct_rms = 0, ct_snr = 0, ct_off = 0, ct_clip = 0;
 static volatile int ct_phase = 0;   /* 0 acquire/track, 1 gain scan */
 
@@ -1150,32 +1190,108 @@ static void gain_scan(void)
     if (!C.quiet) fprintf(stderr, "fpvrx: gain scan  chose LNA %d VGA %d (SNR %.1f dB)\n", bl, bv, best_snr);
 }
 
-/* FM ignores amplitude: the gain only has to keep clear of clipping and of the ADC floor.
-   Cut quickly on clipping; raise slowly, only after a sustained low level (not a fade). */
-static void agc_step(const est_t *e)
+/* Fast AGC, 10 Hz, on the ADC-side level meter. FM ignores amplitude, so the gain only has to
+   keep the signal clear of clipping and of the 8-bit ADC floor: a wide deadband (rms 10..75 of
+   127) where nothing moves, an immediate cut on clipping, and a single jump back up to the
+   target once the level has sat near the floor for 0.2 s (a VTX dropping 25 dB must not leave
+   the picture starved for seconds). The pipeline delay does not matter: the meter is at the ADC. */
+static pthread_mutex_t gmx = PTHREAD_MUTEX_INITIALIZER;   /* who may touch the gains */
+
+static long fa_take(double *rms, double *clip)
 {
-    static int low = 0;
-    if (e->rms <= 0) return;
-    int d = 0;
-    if (e->clip > 1e-2) d = -8;
-    else if (e->clip > 1e-3 || e->rms > 90) d = -4;
-    else if (e->rms < 10) {
-        if (++low >= (g_scanned ? 3 : 2)) { d = g_scanned ? 2 : 6; low = 0; }
-    } else {
-        low = 0;
+    pthread_mutex_lock(&rmx);
+    long n = fa_n, pw = fa_pwr, cl = fa_clip;
+    fa_n = fa_pwr = fa_clip = 0;
+    pthread_mutex_unlock(&rmx);
+    *rms = n > 0 ? sqrt((double)pw / n) : 0;
+    *clip = n > 0 ? (double)cl / n : 0;
+    return n;
+}
+
+static void *agc_thr(void *arg)
+{
+    (void)arg;
+    const double target = 35;
+    int low = 0;
+    double rms, clip;
+    fa_take(&rms, &clip);
+    while (!quit && !g_stop) {
+        ms_sleep(100);
+        long n = fa_take(&rms, &clip);
+        if (n < (long)(0.05 * C.fs)) continue;          /* stalled stream */
+        pthread_mutex_lock(&gmx);
+        if (ct_phase) { pthread_mutex_unlock(&gmx); low = 0; continue; }   /* gain scan owns it */
+        double dt = 20 * log10(target / fmax(rms, 0.5));
+        int want = 2 * (int)lround(dt / 2), d = 0;
+        if (clip > 1e-2) d = want < -8 ? want : -8;      /* clipping hides the true level: cut hard */
+        else if (clip > 1e-3 || rms > 75) d = want < -4 ? want : -4;
+        else if (rms < 10) { if (++low >= 2) d = want > 12 ? 12 : want; }
+        else low = 0;
+        if (d < -12) d = -12;
+        if (d) {
+            low = 0;
+            int l = cur_lna, v = cur_vga + d;
+            /* before the gain scan, keep the LNA as high as the level allows (best noise figure);
+               after it, respect the scan's LNA and only move it when the VGA runs out of range */
+            int vmax = g_scanned ? 62 : 40;
+            while (v > vmax && l < 40) { l += 8; v -= 8; }
+            while (v < 0 && l > 0) { l -= 8; v += 8; }
+            int ol = cur_lna, ov = cur_vga;
+            apply_gain(l, v);
+            if (!C.quiet && (ol != cur_lna || ov != cur_vga))
+                fprintf(stderr, "fpvrx: agc  rms %.0f clip %.1e -> LNA %d VGA %d (%+d dB)\n",
+                        rms, clip, cur_lna, cur_vga, (cur_lna + cur_vga) - (ol + ov));
+        }
+        pthread_mutex_unlock(&gmx);
+        if (d) { ms_sleep(20); fa_take(&rms, &clip); }   /* drop samples from before the change */
     }
-    if (!d) return;
-    if (d < 0) low = 0;
-    int l = cur_lna, v = cur_vga + d;
-    /* before the gain scan, keep the LNA as high as the level allows (best noise figure);
-       after it, respect the scan's LNA and only move it when the VGA runs out of range */
-    int vmax = g_scanned ? 62 : 40;
-    while (v > vmax && l < 40) { l += 8; v -= 8; }
-    while (v < 0 && l > 0) { l -= 8; v += 8; }
-    int ol = cur_lna, ov = cur_vga;
-    apply_gain(l, v);
-    if (!C.quiet && (ol != cur_lna || ov != cur_vga))
-        fprintf(stderr, "fpvrx: agc  rms %.0f clip %.1e -> LNA %d VGA %d\n", e->rms, e->clip, cur_lna, cur_vga);
+    return NULL;
+}
+
+/* raw IQ dumps: Enter in the terminal, or automatically when the picture quality collapses */
+static const char *g_dump_dir = NULL;
+static volatile int dump_req = 0;     /* 1 manual, 2 automatic */
+
+static void *dump_thr(void *arg)
+{
+    (void)arg;
+    while (!quit && !g_stop) {
+        ms_sleep(100);
+        int why = dump_req;
+        if (!why) continue;
+        dump_req = 0;
+        char path[1024], ts[32];
+        time_t now = time(NULL);
+        strftime(ts, sizeof ts, "%Y%m%d-%H%M%S", localtime(&now));
+        snprintf(path, sizeof path, "%s/fpvrx-%s-%.1fMHz-%s.iq", g_dump_dir, ts, cur_freq / 1e6,
+                 why == 1 ? "manual" : "auto");
+        pthread_mutex_lock(&dmx);
+        dumping = 1;
+        long end = dpos, nb = end < DUMPN ? end : DUMPN;
+        pthread_mutex_unlock(&dmx);
+        FILE *fp = fopen(path, "wb");
+        long ok = 0;
+        if (fp) {
+            for (long b = end - nb; b < end; b++)
+                ok += fwrite(dbuf + (size_t)(b % DUMPN) * BLK * 2, (size_t)BLK * 2, 1, fp);
+            if (fclose(fp)) ok = 0;
+        }
+        pthread_mutex_lock(&dmx);
+        dumping = 0;
+        pthread_mutex_unlock(&dmx);
+        if (!fp || ok != nb) fprintf(stderr, "fpvrx: dump  FAILED writing %s: %s\n", path, strerror(errno));
+        else fprintf(stderr, "fpvrx: dump  saved %.1f s of raw IQ to %s  (LNA %d VGA %d rms %.0f SNR %.1f dB)\n",
+                     nb * (double)BLK / C.fs, path, cur_lna, cur_vga, ct_rms, ct_snr);
+    }
+    return NULL;
+}
+
+static void *key_thr(void *arg)
+{
+    (void)arg;
+    char line[256];
+    while (fgets(line, sizeof line, stdin)) dump_req = 1;
+    return NULL;
 }
 
 static void *ctl_thr(void *arg)
@@ -1193,7 +1309,16 @@ static void *ctl_thr(void *arg)
            even if sync flickered (a drifting VTX makes it flicker; that's when retuning matters) */
         int locked = e.lvln > 2000;
 
-        if (C.auto_gain) agc_step(&e);
+        /* quality collapse after a good spell: keep the raw signal for offline analysis */
+        if (dbuf) {
+            static int armed = 0, nauto = 0;
+            if (locked && e.snr > 18) armed = 1;
+            else if (armed && nauto < 3 && e.rms > 0 && e.snr < 12) {
+                armed = 0; nauto++;
+                dump_req = 2;
+                if (!C.quiet) fprintf(stderr, "fpvrx: quality drop (SNR %.1f dB) -> saving raw IQ\n", e.snr);
+            }
+        }
 
         if (C.auto_freq) {
             if (locked) {
@@ -1235,7 +1360,9 @@ static void *ctl_thr(void *arg)
 
         if (!scanned && locked && e.clip < 1e-3 && e.rms > 15 && e.rms < 80 &&
             (!C.auto_freq || fabs(e.off) < 2 * C.deadband)) {
+            pthread_mutex_lock(&gmx);
             ct_phase = 1;
+            pthread_mutex_unlock(&gmx);
             gain_scan();
             scanned = 1;
             g_scanned = 1;
@@ -1662,7 +1789,9 @@ static void usage(void)
         "  --no-auto-freq    don't re-centre the frequency\n"
         "  --no-auto-gain    don't adjust LNA/VGA\n"
         "  --center-ire X    video level to put at the band centre (40)\n"
-        "  --rms-target X    IQ level the gain control aims for, of 127 (40)\n"
+        "  --rms-target X    IQ level the gain scan aims for, of 127 (40)\n"
+        "  --dump-dir DIR    keep the last 2 s of raw IQ; save it to DIR when Enter is pressed\n"
+        "                    or when the picture quality collapses\n"
         "  --fs HZ           input sample rate (20e6)\n"
         "  --bw HZ           video low-pass cutoff (4.6e6)\n"
         "  --taps N          video FIR taps, odd, <=127 (49)\n"
@@ -1695,7 +1824,7 @@ int main(int argc, char **argv)
         { "hackrf", 1, 0, 30 }, { "lna", 1, 0, 31 }, { "vga", 1, 0, 32 }, { "amp", 1, 0, 33 },
         { "no-auto-freq", 0, 0, 34 }, { "no-auto-gain", 0, 0, 35 }, { "center-ire", 1, 0, 36 },
         { "rms-target", 1, 0, 37 }, { "scan", 0, 0, 38 }, { "bands", 1, 0, 39 }, { "scan-only", 0, 0, 40 },
-        { 0, 0, 0, 0 } };
+        { "dump-dir", 1, 0, 41 }, { 0, 0, 0, 0 } };
     int do_scan = 0, scan_only = 0;
     int o;
     while ((o = getopt_long(argc, argv, "h", lo, NULL)) != -1) {
@@ -1733,6 +1862,7 @@ int main(int argc, char **argv)
         case 38: do_scan = 1; break;
         case 39: g_bands = optarg; break;
         case 40: do_scan = scan_only = 1; break;
+        case 41: g_dump_dir = optarg; break;
         default: usage(); return o == 'h' ? 0 : 1;
         }
     }
@@ -1814,7 +1944,22 @@ int main(int argc, char **argv)
         ui_set(0, NULL, NULL, -1);
     }
 
-    if (hdev && (C.auto_freq || C.auto_gain)) pthread_create(&ct, NULL, ctl_thr, NULL);
+    if (hdev && g_dump_dir) {
+        if (mkdir(g_dump_dir, 0755) && errno != EEXIST)
+            fprintf(stderr, "fpvrx: can't create %s: %s\n", g_dump_dir, strerror(errno));
+        dbuf = malloc((size_t)DUMPN * BLK * 2);
+        if (!dbuf) fprintf(stderr, "fpvrx: no memory for the dump buffer; dumps off\n");
+        else {
+            pthread_t dt, kt;
+            pthread_create(&dt, NULL, dump_thr, NULL);
+            if (isatty(0)) {
+                pthread_create(&kt, NULL, key_thr, NULL);
+                if (!C.quiet) fprintf(stderr, "fpvrx: press Enter here to save the last 2 s of raw signal to %s\n", g_dump_dir);
+            }
+        }
+    }
+    if (hdev && (C.auto_freq || C.auto_gain || dbuf)) pthread_create(&ct, NULL, ctl_thr, NULL);
+    if (hdev && C.auto_gain) { pthread_t at; pthread_create(&at, NULL, agc_thr, NULL); }
     pthread_create(&rd, NULL, reader_thr, NULL);
 
     struct timespec t0;

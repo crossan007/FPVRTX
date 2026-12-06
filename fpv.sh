@@ -12,6 +12,7 @@
 #      FIXED=1  disable auto frequency and gain
 #      VLINES (lines per field, 240)  WIDTH (samples per line shown, 740)
 #      SCALE (window height in px, 720)
+#      DUMPS (where raw-IQ snapshots go, ./dumps; ~84 MB each)
 set -euo pipefail
 
 ARG=${1:-scan}
@@ -25,6 +26,7 @@ SCALE=${SCALE:-720}
 
 DIR=$(cd "$(dirname "$0")" && pwd)
 FPVRX="$DIR/fpvrx"
+DUMPS=${DUMPS:-$DIR/dumps}   # raw-IQ snapshots: press Enter in this terminal, or automatic on a quality drop
 [[ -x "$FPVRX" ]] || { echo "build first: gcc -O3 -march=native -ffast-math -pthread -o fpvrx fpvrx.c -lm -l:libhackrf.so.0" >&2; exit 1; }
 
 if [[ "$ARG" == scan ]]; then
@@ -46,7 +48,7 @@ WIN_W=$(awk -v s="$SCALE" 'BEGIN { printf "%d", s * 4 / 3 }')
 if [[ -n "${WAYLAND_DISPLAY:-}" ]]; then export SDL_VIDEODRIVER=${SDL_VIDEODRIVER:-wayland}; fi
 
 "$FPVRX" "${SRC[@]}" --lna "$LNA" --vga "$VGA" --amp "$AMP" "${AUTO[@]}" \
-         --vlines "$VLINES" --width "$WIDTH" "$@" \
+         --vlines "$VLINES" --width "$WIDTH" --dump-dir "$DUMPS" "$@" \
   | ffplay -hide_banner -loglevel error \
       -f rawvideo -pixel_format rgb24 -video_size "${WIDTH}x${H}" -framerate 120 \
       -fflags nobuffer -flags low_delay -framedrop -sync ext \
