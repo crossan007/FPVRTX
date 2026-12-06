@@ -1,0 +1,66 @@
+# fpvrx: notes for Claude
+
+HackRF One analog-FPV receiver: 5.8 GHz FM, NTSC. One C file (`fpvrx.c`), launched by `fpv.sh`, which pipes it into ffplay. Read README.md for the user-facing view.
+
+## Build and test
+
+- `make` builds. It uses `-march=native`; the dev machine is a Xeon E5-2650 v2 (x86-64-v2, **no AVX2**).
+- **Run `make test` after any change to fpvrx.c.** It's offline, deterministic and takes ~10 s once the synthetic signals are cached. All checks must pass.
+- **Reference pictures:** a `WARN picture changed` means the decoded picture differs from `tests/ref/` (synthetic, in git) or `tests/data/ref/` (real captures, git-ignored).
+  - If the change was intended, run `make test-ref` and say so.
+  - If not, it's a regression.
+- `make test K=<group>` runs a subset. `FPVRX_BIN=<path> python3 -I tests/run.py` tests another build, useful to prove a check catches a regression.
+- **Test inputs:**
+  - Real captures in `tests/data/` are git-ignored: `drone-good.iq` (strong), `drone-fading.iq` (fading). Raw dumps from `dumps/` can stand in.
+  - Synthetic signals come from `gen_test.py` (seeded) and are cached in `tests/data/gen/`.
+- The remaining compiler warning (`-Wformat-truncation` in `ui_row`) is known and harmless; the Makefile silences it.
+
+## Hardware and environment facts
+
+- **The user's drone transmits on R8, 5917 MHz** (NTSC camera, Betaflight OSD). Its VTX overheats on the bench and is usually **off**.
+- **Before anything that needs the drone's signal, ask the user to turn the VTX on and wait for confirmation.** That covers `--scan`, `fpv.sh`, captures and live tests.
+  - Receive-only HackRF smoke tests that don't need a signal (shutdown paths, AGC climbing on noise) are fine without asking.
+- libhackrf has no `-dev` package here. Prototypes are declared at the top of fpvrx.c, and it links with `-l:libhackrf.so.0`.
+- **Desktop is Wayland:** ffplay needs `SDL_VIDEODRIVER=wayland` (GLX fails). fpv.sh handles this.
+- GPU is a GTX 980 Ti (NVENC H.264/H.265). If NVML reports a driver/library mismatch, NVENC fails until a reboot, and recording falls back to libx264.
+- The antenna must be connected through an **RP-SMA→SMA adapter**. Without it the signal is weak and fades badly. Check this first if reception looks bad.
+- Interactive tests from a script need a pty: `script -qfc "<cmd>" /dev/null`, with keys piped in.
+
+## Code map (fpvrx.c)
+
+Pipeline: `rx_cb` → ring buffer → `reader_thr` → `worker_thr`/`demod` ×4 → `sync_thr` → `decoder_thr`/`decode_field` ×2 → `writer_thr` → stdout (and the `rec_thr` recorders).
+
+| piece | role |
+|---|---|
+| `rx_cb` | libhackrf callback: copies into the 64 MB ring; feeds the fast level meter (`fa_*`) and the arrival-time log (`tq`, used for the `lag` stat) |
+| `demod` | DC removal, FM discriminator, video FIR, per 2^18-sample block |
+| `sync_thr` | h-sync tracker (both edges; outliers move the timing only when 4 agree; loop gain falls with timing noise), IRE levels, line resampling to 910 samples/line, vsync flywheel (accepts vsync only near line 255+ unless lock is lost) |
+| `decode_field` | NTSC colour from per-line burst phase, chroma low-pass/subtraction, colour killer |
+| `writer_thr` | bob/weave, OSD (`draw_rx_osd`: top-left channel/bars/dBm, bottom green stats row; `draw_rec_ind`), scan/no-signal screens (`render_status`), recorder feed |
+| `agc_thr` | 10 Hz on the ADC-side meter: deadband rms 10–115, cut on clipping, one-step raise near the floor up to a gain ceiling (`gmax`), amp off when out of cut range; also smooths the meter for the OSD |
+| `ctl_thr` | 1 Hz: frequency centring (median of 3 clean readings), one-off LNA `gain_scan`, auto raw-IQ dump on quality collapse |
+| `scan_channels` | startup survey (16 MHz windows, `ring_flush` on every retune), `video_check` of candidates; channels within 12 MHz of a stronger one count as the same transmitter; the winner is chosen by power |
+| `rec_thr` ×2 | `RS[0]` clean, `RS[1]` stats; queue → ffmpeg child (own process group, fragmented MP4); encoder picked once by `rec_pick_encoder` |
+| `key_thr` | raw tty keys via `read(2)` (r/s/d/q) |
+| `dump_thr` | writes the rolling 2 s raw-IQ buffer (`dbuf`) |
+
+## Things that bit us (keep them fixed)
+
+- **Never read stdin with stdio in a thread.** A thread blocked in `fgets` holds the stdin lock, and `exit()` then deadlocks (the "can't Ctrl-C back to the shell" bug). That's why main ends with `_exit` after `rec_shutdown()` and `tty_restore()`.
+- **Flush the ring after every retune.** When the reader isn't running (during the scan), the ring keeps filling with samples from the old frequency.
+- **Don't snap h-sync timing to a single noisy measurement.** That caused the "alternating lines shifted left/right" artifact on weak signals. The weak-signal tests cover it.
+- **Don't choose scan winners by SNR.** An off-channel neighbour 8 MHz away can read higher.
+- **The AGC must not chase fades** beyond the gain ceiling. Above it, the receiver's own noise dominates and extra gain only clips when the signal returns.
+- **ffplay needs `-autoexit`,** or quitting fpvrx leaves the window and fpv.sh hanging.
+- **Fonts are pre-stretched ×1.156 horizontally,** because the 740×480 frame is displayed at 4:3. Regenerate them with `gen_font.py` (font_xs / font_row / font_s / font_l).
+
+## Debug aids
+
+| aid | what it gives |
+|---|---|
+| `FPVRX_DEBUG=1` | field line counts and parity |
+| `FPVRX_DEBUG=2` | per-line `T <time> <in_vsync>` |
+| `FPVRX_OSD=1` | the OSD when decoding files |
+| `--snap FILE --snap-frame N` | saves a frame as PPM |
+| `--null` | no video output |
+| raw dumps | `dumps/*.iq`, int8 IQ at 20 MS/s; decode with `./fpvrx < file` |

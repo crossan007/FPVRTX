@@ -2,7 +2,9 @@
 """Generate a synthetic analog-FPV test signal: NTSC colour bars + grey ramp,
 interlaced sync, FM-modulated, as hackrf_transfer-style int8 IQ at 20 MS/s.
 
-usage: gen_test.py OUT.iq [seconds] [snr_db] [deviation_MHz] [invert] [amplitude]
+usage: gen_test.py OUT.iq [seconds] [snr_db] [deviation_MHz] [invert] [amplitude] [seed]
+
+The same arguments always produce the same file (the noise is seeded).
 """
 import sys
 
@@ -15,6 +17,8 @@ snr_db = float(sys.argv[3]) if len(sys.argv) > 3 else 20.0
 dev_mhz = float(sys.argv[4]) if len(sys.argv) > 4 else 4.0
 invert = int(sys.argv[5]) if len(sys.argv) > 5 else 0
 amp = float(sys.argv[6]) if len(sys.argv) > 6 else 40.0
+seed = int(sys.argv[7]) if len(sys.argv) > 7 else 1
+rng = np.random.default_rng(seed)
 
 FS4 = 315e6 / 88 * 4          # 4*fsc
 SPL = 910
@@ -76,7 +80,7 @@ if invert:
 phase = np.cumsum(2 * np.pi * f / 20e6)
 z = np.exp(1j * phase)
 sig_rms = 1.0
-noise = (np.random.randn(len(z)) + 1j * np.random.randn(len(z))) / np.sqrt(2) * 10 ** (-snr_db / 20)
+noise = (rng.standard_normal(len(z)) + 1j * rng.standard_normal(len(z))) / np.sqrt(2) * 10 ** (-snr_db / 20)
 z = z + noise + 0.05 * (1 + 1j)                      # plus a DC offset like the HackRF's
 z *= amp
 iq = np.empty(2 * len(z), dtype=np.int8)
