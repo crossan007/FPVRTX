@@ -1062,7 +1062,7 @@ static void *writer_thr(void *arg)
 /* Auto-tuner: frequency centring + gain control, live on the HackRF   */
 
 static double cur_freq;
-static int cur_lna, cur_vga, g_scanned = 0;
+static int cur_lna, cur_vga, cur_amp, g_scanned = 0;
 static volatile double ct_rms = 0, ct_snr = 0, ct_off = 0, ct_clip = 0;
 static volatile int ct_phase = 0;   /* 0 acquire/track, 1 gain scan */
 
@@ -1214,8 +1214,10 @@ static void *agc_thr(void *arg)
     const double target = 35;
     /* Above about LNA+VGA 64 (amp on) the receiver's own noise already sits a few LSB above the
        ADC floor, so more gain can't improve the SNR of a faded signal: it only clips when the
-       signal comes back (measured with the VTX off: noise rms ~4 at 64, ~34 at 86). */
-    const int gmax = 64 + (C.amp ? 0 : 14);
+       signal comes back (measured with the VTX off: noise rms ~4 at 64, ~34 at 86).
+       Totals here include the front-end amp (+14 dB when on); the AGC may switch it off when a
+       strong signal needs more cut than LNA and VGA can give, and back on (if allowed) later. */
+    const int gmax = 64 + 14;
     int low = 0, sinceclip = 100;
     double rms, clip;
     fa_take(&rms, &clip);
@@ -1236,7 +1238,7 @@ static void *agc_thr(void *arg)
                unless the ADC is really starved */
             int need = (sinceclip < 20 && rms > 4) ? 8 : 2;
             if (++low >= need) {
-                int room = gmax - (cur_lna + cur_vga);
+                int room = gmax - (cur_lna + cur_vga + 14 * cur_amp);
                 d = want > 12 ? 12 : want;
                 if (d > room) d = room > 0 ? room & ~1 : 0;
                 if (!d) low = 0;
@@ -1247,17 +1249,21 @@ static void *agc_thr(void *arg)
         if (d < -12) d = -12;
         if (d) {
             low = 0;
-            int l = cur_lna, v = cur_vga + d;
+            int l = cur_lna, v = cur_vga + d, a = cur_amp;
             /* before the gain scan, keep the LNA as high as the level allows (best noise figure);
                after it, respect the scan's LNA and only move it when the VGA runs out of range */
             int vmax = g_scanned ? 62 : 40;
             while (v > vmax && l < 40) { l += 8; v -= 8; }
             while (v < 0 && l > 0) { l -= 8; v += 8; }
-            int ol = cur_lna, ov = cur_vga;
+            if (v < 0 && a) { a = 0; v += 14; }              /* out of LNA/VGA: drop the amp */
+            if (v > 62 && l >= 40 && !a && C.amp) { a = 1; v -= 14; }
+            int ol = cur_lna, ov = cur_vga, oa = cur_amp;
+            if (a != cur_amp) { hackrf_set_amp_enable(hdev, (uint8_t)a); cur_amp = a; }
             apply_gain(l, v);
-            if (!C.quiet && (ol != cur_lna || ov != cur_vga))
-                fprintf(stderr, "fpvrx: agc  rms %.0f clip %.1e -> LNA %d VGA %d (%+d dB)\n",
-                        rms, clip, cur_lna, cur_vga, (cur_lna + cur_vga) - (ol + ov));
+            if (!C.quiet && (ol != cur_lna || ov != cur_vga || oa != cur_amp))
+                fprintf(stderr, "fpvrx: agc  rms %.0f clip %.1e -> amp %d LNA %d VGA %d (%+d dB)\n",
+                        rms, clip, cur_amp, cur_lna, cur_vga,
+                        (cur_lna + cur_vga + 14 * cur_amp) - (ol + ov + 14 * oa));
         }
         pthread_mutex_unlock(&gmx);
         if (d) { ms_sleep(20); fa_take(&rms, &clip); }   /* drop samples from before the change */
@@ -1400,6 +1406,7 @@ static int open_hackrf(void)
     hackrf_set_sample_rate(hdev, C.fs);
     hackrf_set_baseband_filter_bandwidth(hdev, hackrf_compute_baseband_filter_bw((uint32_t)C.fs));
     hackrf_set_amp_enable(hdev, (uint8_t)C.amp);
+    cur_amp = C.amp;
     cur_lna = -1; cur_vga = -1;
     apply_gain(C.lna, C.vga);
     apply_freq(C.freq > 0 ? C.freq : 5800e6);
@@ -1734,17 +1741,19 @@ static double scan_channels(void)
         fprintf(stderr, "fpvrx: scan  surveyed %d-%d MHz (%d channels) in %d windows, %.2f s\n",
                 lo, hi, nch, nwin, survey_s);
 
-    /* stage 2: verify the strongest candidates (skip ones within 8 MHz of one already queued) */
+    /* stage 2: verify the strongest candidates. An analog FM signal is ~20 MHz wide, so channels
+       within 12 MHz of a stronger one are the same transmitter seen off-centre: skip them (a strong
+       signal still decodes as "video" 8 MHz off, but the picture there is broken). */
     int vl[8], nvl = 0;
     for (int k = 0; k < nch && nvl < 8; k++) {
         if (cand[k].pwr_db < 3.0) break;
         int near = 0;
-        for (int j = 0; j < nvl; j++) near |= abs(cand[vl[j]].mhz - cand[k].mhz) < 8;
+        for (int j = 0; j < nvl; j++) near |= abs(cand[vl[j]].mhz - cand[k].mhz) < 12;
         if (!near) vl[nvl++] = k;
     }
     char res[8][48];
     int resc[8];
-    double best_f = 0, best_snr = -1e9;
+    double best_f = 0, best_pwr = -1e9;
     for (int i = 0; i < nvl && !g_stop; i++) {
         cand_t *cd = &cand[vl[i]];
         char q[48];
@@ -1778,7 +1787,9 @@ static double scan_channels(void)
             if (video) fprintf(stderr, "  (sync %.2f, SNR %.1f dB)", sc, snr);
             fprintf(stderr, "\n");
         }
-        if (video && snr > best_snr) { best_snr = snr; best_f = cd->mhz * 1e6; }
+        /* the strongest video wins: channel power peaks on the carrier, while the sync-noise SNR
+           can read high off-centre, where the band edge flattens the noise */
+        if (video && cd->pwr_db > best_pwr) { best_pwr = cd->pwr_db; best_f = cd->mhz * 1e6; }
     }
     if (nvl == 0) {
         if (!C.quiet) fprintf(stderr, "fpvrx: scan  nothing above the noise floor\n");
@@ -2002,10 +2013,10 @@ int main(int argc, char **argv)
             double bu = st_burst_n > 0 ? st_burst / st_burst_n : 0;
             st_burst = 0; st_burst_n = 0;
             if (hdev)
-                fprintf(stderr, "fpvrx: %4.1f MS/s %3.0f f/s drop %ld %s burst %4.1f | %.3f MHz off %+5.0f kHz | LNA %2d VGA %2d rms %3.0f SNR %4.1f dB | ovf %ld\n",
+                fprintf(stderr, "fpvrx: %4.1f MS/s %3.0f f/s drop %ld %s burst %4.1f | %.3f MHz off %+5.0f kHz | amp %d LNA %2d VGA %2d rms %3.0f SNR %4.1f dB | ovf %ld\n",
                         (b - pb) * (double)BLK / dt / 1e6, (f - pf) / dt, (long)st_fdrop,
                         sy_locked ? "LOCK" : "hunt", bu, cur_freq / 1e6, ct_off / 1e3,
-                        cur_lna, cur_vga, ct_rms, ct_snr, (long)st_ovf);
+                        cur_amp, cur_lna, cur_vga, ct_rms, ct_snr, (long)st_ovf);
             else
                 fprintf(stderr, "fpvrx: %5.1f MS/s  %3.0f fields/s  drop %ld  %s pol %+d  L %.2f  sync-blank %.3f  burst %.1f IRE  relock %ld  backlog %ld\n",
                         (b - pb) * (double)BLK / dt / 1e6, (f - pf) / dt, (long)st_fdrop,
